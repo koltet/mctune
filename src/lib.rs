@@ -13,7 +13,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// What the app needs from the system it runs on.
@@ -79,6 +79,7 @@ struct App {
     lock: Option<u8>, // listen for this note only
     hz: Arc<AtomicU32>, // f32 bits from the audio thread; 0 = no pitch
     stream: Option<cpal::Stream>,
+    lost: Arc<OnceLock<Instant>>, // when the system closed the stream
     error: Option<String>,
     asked: bool,
     denied: bool,
@@ -107,6 +108,7 @@ impl App {
             lock: None,
             hz: Arc::default(),
             stream: None,
+            lost: Arc::default(),
             error: None,
             asked: false,
             denied: false,
@@ -144,6 +146,16 @@ impl App {
 
     /// Releases the mic when backgrounded; reopens it (after permission) when back.
     fn listen(&mut self, ctx: &egui::Context) {
+        if let Some(at) = self.lost.get() {
+            // As when headphones are plugged in. Give the system a moment to finish.
+            let wait = Duration::from_millis(500).saturating_sub(at.elapsed());
+            if wait.is_zero() {
+                self.stream = None;
+                self.lost = Default::default(); // a new one, as the old stream may report again
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
         if !ctx.input(|i| i.focused) {
             self.stream = None;
             self.hz = Default::default();
@@ -154,7 +166,7 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(500));
             } else {
                 let strings = self.tuning().notes.iter().map(|&m| midi_hz(m as f32)).collect();
-                match start_stream(self.range(), strings, self.hz.clone(), ctx.clone()) {
+                match start_stream(self.range(), strings, self.hz.clone(), self.lost.clone(), ctx.clone()) {
                     Ok(s) => self.stream = Some(s),
                     Err(e) => self.error = Some(e.to_string()),
                 }
@@ -213,12 +225,13 @@ fn glide(from: f32, target: f32, dt: f32) -> f32 {
     from + (target - from) * (1.0 - (-dt / (0.35 - 0.25 * far)).exp())
 }
 
-fn start_stream((lo, hi): (f32, f32), strings: Vec<f32>, out: Arc<AtomicU32>, ctx: egui::Context) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
+fn start_stream((lo, hi): (f32, f32), strings: Vec<f32>, out: Arc<AtomicU32>, lost: Arc<OnceLock<Instant>>, ctx: egui::Context) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
     let device = cpal::default_host().default_input_device().ok_or("No microphone found")?;
     let config: cpal::StreamConfig = device.default_input_config()?.into();
     let channels = config.channels as usize;
     let sr = config.sample_rate.0 as f32;
     let hop = 1024; // about 47 readings a second
+    let waker = ctx.clone();
     let (send, blocks) = std::sync::mpsc::channel::<Vec<f32>>();
     // Not in the audio callback, which must return at once or sound is lost. Ends when the stream is dropped.
     std::thread::spawn(move || {
@@ -234,7 +247,7 @@ fn start_stream((lo, hi): (f32, f32), strings: Vec<f32>, out: Arc<AtomicU32>, ct
                 heard[at..].copy_from_slice(&block);
             }
             let hz = det.detect(&heard);
-            let hz = steady.push(hz, det.level());
+            let hz = steady.push(hz, det.level(), det.plucked());
             out.store(hz.unwrap_or(0.0).to_bits(), Relaxed);
             if hz.is_some() || had {
                 ctx.request_repaint();
@@ -242,6 +255,11 @@ fn start_stream((lo, hi): (f32, f32), strings: Vec<f32>, out: Arc<AtomicU32>, ct
             had = hz.is_some();
         }
     });
+    let on_error = move |e| {
+        eprintln!("audio error: {e}");
+        let _ = lost.set(Instant::now());
+        waker.request_repaint();
+    };
     let mut block = Vec::with_capacity(hop);
     let stream = device.build_input_stream(
         &config,
@@ -253,7 +271,7 @@ fn start_stream((lo, hi): (f32, f32), strings: Vec<f32>, out: Arc<AtomicU32>, ct
                 }
             }
         },
-        |e| eprintln!("audio error: {e}"),
+        on_error,
         None,
     )?;
     stream.play()?;
