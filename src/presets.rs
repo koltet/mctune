@@ -636,6 +636,18 @@ pub const INSTRUMENTS: &[Instrument] = &[
     },
 ];
 
+/// A tuning by name, as positions change from version to version.
+pub fn saved((i, j): (usize, usize)) -> String {
+    format!("{}\n{}", INSTRUMENTS[i].name, INSTRUMENTS[i].tunings[j].name)
+}
+
+/// The tuning `saved` gave this text for, unless it no longer exists.
+pub fn find(text: &str) -> Option<(usize, usize)> {
+    let (instrument, tuning) = text.split_once('\n')?;
+    let i = INSTRUMENTS.iter().position(|i| i.name == instrument)?;
+    Some((i, INSTRUMENTS[i].tunings.iter().position(|t| t.name == tuning)?))
+}
+
 pub fn midi_hz(m: f32) -> f32 {
     440.0 * 2f32.powf((m - 69.0) / 12.0)
 }
@@ -690,4 +702,16 @@ fn names() {
     assert_eq!(note_name(40), "E2");
     assert_eq!(note_name(69), "A4");
     assert!((midi_hz(40.0) - 82.407).abs() < 0.01);
+}
+
+#[test]
+fn every_tuning_is_found_again() {
+    for (i, ins) in INSTRUMENTS.iter().enumerate() {
+        for j in 0..ins.tunings.len() {
+            assert_eq!(find(&saved((i, j))), Some((i, j)));
+        }
+    }
+    for text in ["", "Guitar", "Guitar\nNo such tuning", "No such instrument\nStandard"] {
+        assert_eq!(find(text), None);
+    }
 }
