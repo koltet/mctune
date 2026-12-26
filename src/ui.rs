@@ -16,6 +16,7 @@ pub struct Picker {
     query: String,
     typing: bool, // opened from the search bar
     fresh: bool,  // first frame
+    found: Option<(String, Vec<(usize, usize)>)>, // the last search and its results
 }
 
 enum Icon {
@@ -145,7 +146,12 @@ impl App {
         let screen = ctx.screen_rect();
         let ppp = ctx.pixels_per_point();
         // Between the status bar and the navigation bar or keyboard.
-        let (top, bottom) = (self.platform.content)().map_or((24.0, screen.bottom()), |(top, bottom)| (top / ppp, (bottom / ppp).min(screen.bottom())));
+        let content = (self.platform.content)();
+        if content.is_none() && cfg!(target_os = "android") {
+            // Not known yet, and nothing tells the app when it is.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let (top, bottom) = content.map_or((24.0, screen.bottom()), |(top, bottom)| (top / ppp, (bottom / ppp).min(screen.bottom())));
         let side = 16.0 + ((screen.width() - 600.0) / 2.0).max(0.0);
         let area = Rect::from_min_max(pos2(side, top + 8.0), pos2(screen.right() - side, bottom - 16.0));
         egui::CentralPanel::default().frame(egui::Frame::new().fill(SURFACE)).show(ctx, |ui| {
@@ -181,7 +187,7 @@ impl App {
         let rest = Rect::from_min_max(pos2(area.left(), card.bottom()), area.max);
         let mut ask = false;
         let mut tapped = None;
-        if let Some(e) = &self.error {
+        if let Some(e) = &self.mic.error() {
             ask = message(ui, t, rest, "Can't use the microphone", e, "Try again");
         } else if self.denied {
             ask = message(
@@ -197,11 +203,11 @@ impl App {
         }
 
         if ask {
-            self.error = None;
+            self.mic.clear_error();
             self.asked = false; // asks again on the next frame
         }
         if search.clicked() || choose.clicked() {
-            self.picker = Some(Picker { inst: self.inst, query: String::new(), typing: search.clicked(), fresh: true });
+            self.picker = Some(Picker { inst: self.inst, query: String::new(), typing: search.clicked(), fresh: true, found: None });
         }
         if tapped.is_some() {
             self.lock = tapped.filter(|_| tapped != self.lock);
@@ -289,7 +295,8 @@ impl App {
         small(pos2(mid.right(), y), Align2::RIGHT_TOP, "Sharp");
         if let Some(i) = self.string {
             let hz = midi_hz(notes[i] as f32 + self.cents / 100.0);
-            small(pos2(x, y), Align2::CENTER_TOP, &format!("{:+.0} cents  ·  {hz:.1} Hz", self.cents));
+            let cents = self.cents.round() + 0.0; // never "-0"
+            small(pos2(x, y), Align2::CENTER_TOP, &format!("{cents:+.0} cents  ·  {hz:.1} Hz"));
         }
         y += 28.0;
 
@@ -446,7 +453,11 @@ impl App {
         }
 
         let found = if searching {
-            search(&picker.query)
+            // Not on every frame: it goes through every tuning's notes.
+            match picker.found.take() {
+                Some((query, found)) if query == picker.query => found,
+                _ => search(&picker.query),
+            }
         } else {
             (0..INSTRUMENTS[picker.inst].tunings.len()).map(|j| (picker.inst, j)).collect()
         };
@@ -480,9 +491,7 @@ impl App {
 
         if let Some(at) = picked {
             if at != (self.inst, self.tun) {
-                (self.inst, self.tun) = at;
-                self.lock = None;
-                self.retune();
+                self.choose(at);
             }
             close = true;
         }
@@ -490,6 +499,7 @@ impl App {
             ui.ctx().request_repaint();
         } else {
             picker.fresh = false;
+            picker.found = searching.then(|| (picker.query.clone(), found));
             self.picker = Some(picker);
         }
     }

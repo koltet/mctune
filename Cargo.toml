@@ -8,6 +8,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 rustfft = "6"
+realfft = "3"
 cpal = "0.15"
 eframe = { version = "0.31", default-features = false, features = ["glow"] }
 
@@ -28,10 +29,12 @@ strip = true
 panic = "abort"
 opt-level = "s"
 
-# Pitch detection runs in the audio callback, so it stays optimised for speed.
+# Pitch detection runs all the time, so it stays optimised for speed.
 [profile.release.package.mctune]
 opt-level = 3
 [profile.release.package.rustfft]
+opt-level = 3
+[profile.release.package.realfft]
 opt-level = 3
 
 [package.metadata.android]
@@ -62,5 +65,7 @@ theme = "@style/AppTheme"
 
 [package.metadata.android.application.activity]
 orientation = "portrait"
+# A second copy of the activity couldn't run in the same process.
+launch_mode = "singleTask"
 # The app can't be restarted inside its process, so it handles every one of these changes itself.
-config_changes = "orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|fontScale|locale|layoutDirection|keyboard|keyboardHidden|navigation"
+config_changes = "orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|fontScale|locale|layoutDirection|keyboard|keyboardHidden|navigation|touchscreen|mcc|mnc|colorMode|fontWeightAdjustment"

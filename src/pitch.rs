@@ -4,6 +4,7 @@
 //! of new peaks in the spectrum (as in Böck and Widmer's SuperFlux), the spectrum from just before it is
 //! subtracted, and the period of what remains, the new string, is found by autocorrelation, corrected for the
 //! window (Boersma) and taking the first of the highest peaks (McLeod and Wyvill).
+use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -22,12 +23,15 @@ pub struct Detector {
     hann: Vec<f32>,
     level: f32,
     strings: Vec<f32>,
-    wide: Arc<dyn Fft<f32>>, // twice the window, so its autocorrelation doesn't wrap round
+    wide: Arc<dyn RealToComplex<f32>>, // twice the window, so its autocorrelation doesn't wrap round
+    back: Arc<dyn ComplexToReal<f32>>,
+    signal: Vec<f32>,
     b: Vec<Complex32>,
     long: Vec<f32>,              // Hann, over the whole window
     long_acf: Vec<f32>,          // its autocorrelation
     spectra: VecDeque<Vec<f32>>, // power spectra of the last readings, newest first
     before: Vec<f32>,            // the one from just before the last pluck
+    around: Vec<f32>,            // the loudest of it near each frequency
     since: usize,                // readings since that pluck
     last: Option<f32>,
 }
@@ -47,18 +51,19 @@ impl Detector {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(n);
         let ifft = planner.plan_fft_inverse(n);
-        let wide = planner.plan_fft_forward(2 * n);
-        let scratch_len = [&fft, &ifft, &wide].map(|f| f.get_inplace_scratch_len()).into_iter().max().unwrap();
+        let mut planner = RealFftPlanner::new();
+        let (wide, back) = (planner.plan_fft_forward(2 * n), planner.plan_fft_inverse(2 * n));
+        let scratch_len = [fft.get_inplace_scratch_len(), ifft.get_inplace_scratch_len(), wide.get_scratch_len(), back.get_scratch_len()].into_iter().max().unwrap();
+        let mut scratch = vec![Complex32::default(); scratch_len];
         let hann = |len: usize| (0..len).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / len as f32).cos()).collect::<Vec<f32>>();
         let long = hann(n);
-        let mut b = vec![Complex32::default(); 2 * n];
-        for (b, &w) in b.iter_mut().zip(&long) {
-            b.re = w;
-        }
-        wide.process(&mut b);
+        let mut signal = vec![0.0; 2 * n];
+        signal[..n].copy_from_slice(&long);
+        let mut b = wide.make_output_vec();
+        wide.process_with_scratch(&mut signal, &mut b, &mut scratch).unwrap();
         b.iter_mut().for_each(|v| *v = v.norm_sqr().into());
-        wide.process(&mut b);
-        let long_acf = b[..n / 2].iter().map(|v| v.re / b[0].re).collect();
+        back.process_with_scratch(&mut b, &mut signal, &mut scratch).unwrap();
+        let long_acf = signal[..n / 2].iter().map(|v| v / signal[0]).collect();
         Self {
             sr,
             n,
@@ -67,18 +72,21 @@ impl Detector {
             fft,
             ifft,
             a: vec![Complex32::default(); n],
-            scratch: vec![Complex32::default(); scratch_len],
+            scratch,
             d: vec![0.0; n / 2],
             cm: vec![0.0; n / 2],
             hann: hann(n - n / 4),
             level: 0.0,
             strings: strings.to_vec(),
             wide,
+            back,
+            signal,
             b,
             long,
             long_acf,
             spectra: VecDeque::with_capacity(HISTORY),
             before: vec![0.0; n + 1],
+            around: vec![0.0; n + 1],
             since: usize::MAX / 2,
             last: None,
         }
@@ -121,11 +129,11 @@ impl Detector {
     /// Updates the spectra, and starts afresh from the one before if many of the peaks are new.
     fn watch_for_pluck(&mut self, x: &[f32]) {
         let n = self.n;
-        for (b, (&x, &w)) in self.b.iter_mut().zip(x.iter().zip(&self.long)) {
-            *b = (x * w).into();
+        for (s, (&x, &w)) in self.signal.iter_mut().zip(x.iter().zip(&self.long)) {
+            *s = x * w;
         }
-        self.b[n..].fill(Complex32::default());
-        self.wide.process_with_scratch(&mut self.b, &mut self.scratch);
+        self.signal[n..].fill(0.0);
+        self.wide.process_with_scratch(&mut self.signal, &mut self.b, &mut self.scratch).unwrap();
         let mut now = if self.spectra.len() == HISTORY { self.spectra.pop_back().unwrap() } else { vec![0.0; n + 1] };
         for (p, v) in now.iter_mut().zip(&self.b) {
             *p = v.norm_sqr();
@@ -144,6 +152,9 @@ impl Detector {
             if risen > 0.2 * all && self.since > 8 {
                 self.since = 0;
                 self.before.copy_from_slice(self.spectra.back().unwrap());
+                for (k, around) in self.around.iter_mut().enumerate() {
+                    *around = self.before[k.saturating_sub(2)..=(k + 2).min(n)].iter().copied().fold(0.0, f32::max);
+                }
             }
         }
         self.spectra.push_front(now);
@@ -151,23 +162,20 @@ impl Detector {
 
     /// Frequency, by autocorrelation, of what the last pluck added, if that is clear and still loud enough.
     fn added_period(&mut self) -> Option<f32> {
-        let n = self.n;
         let now = &self.spectra[0];
         let (mut all, mut new) = (0.0, 0.0);
-        for k in 0..=n {
-            let was = self.before[k.saturating_sub(2)..=(k + 2).min(n)].iter().copied().fold(0.0, f32::max);
-            let p = (now[k] - OVER * was).max(0.0);
-            all += now[k];
+        for ((b, &now), &was) in self.b.iter_mut().zip(now).zip(&self.around) {
+            let p = (now - OVER * was).max(0.0);
+            all += now;
             new += p;
-            self.b[k] = p.into();
-            self.b[(2 * n - k) % (2 * n)] = p.into();
+            *b = p.into();
         }
         if new <= 0.1 * all {
             return None;
         }
-        self.wide.process_with_scratch(&mut self.b, &mut self.scratch);
+        self.back.process_with_scratch(&mut self.b, &mut self.signal, &mut self.scratch).unwrap();
         for t in 1..=self.max_lag + 1 {
-            self.d[t] = self.b[t].re / self.b[0].re / self.long_acf[t];
+            self.d[t] = self.signal[t] / self.signal[0] / self.long_acf[t];
         }
         let d = &self.d;
         let peaks = || (self.min_lag..=self.max_lag).filter(|&t| d[t] > d[t - 1] && d[t] >= d[t + 1]);
@@ -305,13 +313,7 @@ impl Detector {
             if step > 3.0 {
                 return Partial::default();
             }
-            let turn = Complex32::from_polar(1.0, -step);
-            let (mut a, mut b, mut phase) = (Complex32::default(), Complex32::default(), Complex32::new(1.0, 0.0));
-            for (j, &w) in self.hann.iter().enumerate() {
-                a += phase * (w * x[j]);
-                b += phase * (w * x[j + hop]);
-                phase *= turn;
-            }
+            let (a, b) = self.correlate(x, step);
             let moved = (b * a.conj() * Complex32::from_polar(1.0, -step * hop as f32)).arg();
             let partial = Partial { level: a.norm() + b.norm(), hz: near + moved / hop as f32 * self.sr / std::f32::consts::TAU / k };
             if i == 0 && (partial.hz / hz - 1.0).abs() < 0.01 {
@@ -319,6 +321,33 @@ impl Detector {
             }
             partial
         })
+    }
+
+    /// `x`, from its start and from a quarter of the window later, against a tone turning by `step` a sample.
+    fn correlate(&self, x: &[f32], step: f32) -> (Complex32, Complex32) {
+        // Eight samples at a time, in plain arrays, which the compiler turns into SIMD.
+        const L: usize = 8;
+        let mut phase = [[0.0f32; L]; 2];
+        for i in 0..L {
+            (phase[1][i], phase[0][i]) = (-step * i as f32).sin_cos();
+        }
+        let (sin, cos) = (-step * L as f32).sin_cos();
+        let mut sums = [[0.0f32; L]; 4];
+        let x2 = &x[self.n / 4..];
+        for ((w, x), x2) in self.hann.chunks_exact(L).zip(x.chunks_exact(L)).zip(x2.chunks_exact(L)) {
+            for i in 0..L {
+                let (re, im) = (phase[0][i], phase[1][i]);
+                let (a, b) = (w[i] * x[i], w[i] * x2[i]);
+                sums[0][i] += re * a;
+                sums[1][i] += im * a;
+                sums[2][i] += re * b;
+                sums[3][i] += im * b;
+                phase[0][i] = re * cos - im * sin;
+                phase[1][i] = re * sin + im * cos;
+            }
+        }
+        let [a_re, a_im, b_re, b_im] = sums.map(|s| s.iter().sum());
+        (Complex32::new(a_re, a_im), Complex32::new(b_re, b_im))
     }
 }
 

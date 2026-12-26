@@ -1,5 +1,6 @@
 #[cfg(target_os = "android")]
 mod android;
+mod mic;
 mod pitch;
 mod presets;
 mod theme;
@@ -7,13 +8,15 @@ mod ui;
 
 pub use pitch::{Detector, Steady};
 use presets::{midi_hz, Tuning, INSTRUMENTS};
+use mic::{Mic, Target};
 use theme::Theme;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 use std::collections::VecDeque;
+#[cfg(target_os = "android")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What the app needs from the system it runs on.
@@ -29,7 +32,16 @@ pub struct Platform {
     pub auto_update: bool,
     /// Turns auto-update on or off, and returns which it now is.
     pub set_auto_update: Box<dyn Fn(bool) -> bool>,
+    /// The instrument and tuning last saved, if any, and how to save them.
+    pub tuning: Option<String>,
+    pub save_tuning: Box<dyn Fn(&str)>,
+    /// Keeps the screen on, or lets it turn off as usual.
+    pub keep_awake: Box<dyn Fn(bool)>,
+    /// Calls back whenever the app is left (false) or returned to (true), from any thread.
+    pub on_front: Box<dyn Fn(OnFront)>,
 }
+
+pub type OnFront = Box<dyn Fn(bool) + Send + Sync>;
 
 impl Default for Platform {
     fn default() -> Self {
@@ -41,6 +53,10 @@ impl Default for Platform {
             leave: Box::new(|| ()),
             auto_update: true,
             set_auto_update: Box::new(|on| on),
+            tuning: None,
+            save_tuning: Box::new(|_| ()),
+            keep_awake: Box::new(|_| ()),
+            on_front: Box::new(|_| ()),
         }
     }
 }
@@ -52,6 +68,12 @@ pub fn run(options: eframe::NativeOptions, platform: Platform) -> eframe::Result
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: android_activity::AndroidApp) {
+    // winit can't start twice in one process. Life.java ends it with the activity, but Android can also start a
+    // new one before closing the old. Then this closes quietly, and the next launch works.
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Relaxed) {
+        std::process::exit(0);
+    }
     let platform = android::platform(&app);
     android::update(&app);
     run(eframe::NativeOptions { android_app: Some(app), ..Default::default() }, platform).unwrap();
@@ -77,39 +99,45 @@ struct App {
     inst: usize,
     tun: usize,
     lock: Option<u8>, // listen for this note only
-    hz: Arc<AtomicU32>, // f32 bits from the audio thread; 0 = no pitch
-    stream: Option<cpal::Stream>,
-    lost: Arc<OnceLock<Instant>>, // when the system closed the stream
-    error: Option<String>,
+    hz: Arc<AtomicU32>, // f32 bits from the microphone's thread; 0 = no pitch
+    mic: Mic,
     asked: bool,
     denied: bool,
     string: Option<usize>,
     cents: f32,
     in_tune: bool,
     trace: VecDeque<(f64, f32)>, // time and cents, oldest first
-    last: Instant,
+    last: Instant, // when there was last a pitch
+    awake: bool,
 }
 
 /// How far off still counts as in tune, once there.
 const IN_TUNE_CENTS: f32 = 5.0;
+/// How long the screen stays on after the last note: both hands are on the instrument, not the phone.
+const AWAKE: Duration = Duration::from_secs(60);
 
 impl App {
     fn new(ctx: &egui::Context, mut platform: Platform) -> Self {
         let theme = Theme::new(platform.font_scale);
         theme.apply(ctx, platform.font.take());
+        let (inst, tun) = platform.tuning.take().and_then(|saved| presets::find(&saved)).unwrap_or((0, 0));
+        let mic = Mic::new(ctx.clone());
+        let (left, waker) = (mic.clone(), ctx.clone());
+        (platform.on_front)(Box::new(move |front| {
+            left.set_front(front);
+            waker.request_repaint();
+        }));
         Self {
             platform,
             theme,
             logo: ui::logo(ctx),
             settings: false,
             picker: None,
-            inst: 0,
-            tun: 0,
+            inst,
+            tun,
             lock: None,
             hz: Arc::default(),
-            stream: None,
-            lost: Arc::default(),
-            error: None,
+            mic,
             asked: false,
             denied: false,
             string: None,
@@ -117,6 +145,7 @@ impl App {
             in_tune: false,
             trace: VecDeque::new(),
             last: Instant::now(),
+            awake: false,
         }
     }
 
@@ -135,42 +164,61 @@ impl App {
         }
     }
 
-    /// Starts listening afresh after a change of tuning or lock.
+    /// Switches to another tuning and remembers it for the next launch.
+    fn choose(&mut self, at: (usize, usize)) {
+        (self.inst, self.tun) = at;
+        self.lock = None;
+        (self.platform.save_tuning)(&presets::saved(at));
+        self.retune();
+    }
+
+    /// Starts afresh after a change of tuning or lock.
     fn retune(&mut self) {
-        self.stream = None; // restarted next frame with a window sized for the new range
         self.string = None;
         self.in_tune = false;
         self.trace.clear();
-        self.hz = Default::default(); // a new one, as the old stream may still have a reading to deliver
+        self.hz = Default::default(); // a new one, as there may still be a reading on its way to the old
+        if self.mic.listening() {
+            self.mic.listen(self.target());
+        }
     }
 
-    /// Releases the mic when backgrounded; reopens it (after permission) when back.
+    fn target(&self) -> Target {
+        let strings = self.tuning().notes.iter().map(|&m| midi_hz(m as f32)).collect();
+        Target { range: self.range(), strings, hz: self.hz.clone() }
+    }
+
+    /// Releases the mic when another window has the focus; reopens it (after permission) when back.
     fn listen(&mut self, ctx: &egui::Context) {
-        if let Some(at) = self.lost.get() {
-            // As when headphones are plugged in. Give the system a moment to finish.
-            let wait = Duration::from_millis(500).saturating_sub(at.elapsed());
-            if wait.is_zero() {
-                self.stream = None;
-                self.lost = Default::default(); // a new one, as the old stream may report again
-            } else {
-                ctx.request_repaint_after(wait);
-            }
-        }
         if !ctx.input(|i| i.focused) {
-            self.stream = None;
+            self.mic.stop();
             self.hz = Default::default();
-        } else if self.stream.is_none() && self.error.is_none() {
+        } else if !self.mic.listening() && self.mic.error().is_none() {
             self.denied = !(self.platform.mic_permission)(!self.asked);
             if self.denied {
                 self.asked = true;
                 ctx.request_repaint_after(Duration::from_millis(500));
             } else {
-                let strings = self.tuning().notes.iter().map(|&m| midi_hz(m as f32)).collect();
-                match start_stream(self.range(), strings, self.hz.clone(), self.lost.clone(), ctx.clone()) {
-                    Ok(s) => self.stream = Some(s),
-                    Err(e) => self.error = Some(e.to_string()),
-                }
+                self.hz = Default::default();
+                self.mic.listen(self.target());
             }
+        }
+    }
+
+    /// Whether the tuner itself is on screen.
+    fn tuning_now(&self) -> bool {
+        self.picker.is_none() && !self.settings
+    }
+
+    /// Keeps the screen on while there are notes, and for a while after.
+    fn stay_awake(&mut self, ctx: &egui::Context) {
+        let left = AWAKE.saturating_sub(self.last.elapsed());
+        if self.awake == left.is_zero() {
+            self.awake = !self.awake;
+            (self.platform.keep_awake)(self.awake);
+        }
+        if self.awake {
+            ctx.request_repaint_after(left);
         }
     }
 
@@ -212,7 +260,7 @@ impl App {
         while self.trace.front().is_some_and(|&(t, _)| now - t > ui::TRACE_SECS) {
             self.trace.pop_front();
         }
-        if self.string.is_some() {
+        if self.string.is_some() && self.tuning_now() {
             ctx.request_repaint(); // animate; when nothing is playing, the next pitch wakes us
         }
     }
@@ -225,64 +273,13 @@ fn glide(from: f32, target: f32, dt: f32) -> f32 {
     from + (target - from) * (1.0 - (-dt / (0.35 - 0.25 * far)).exp())
 }
 
-fn start_stream((lo, hi): (f32, f32), strings: Vec<f32>, out: Arc<AtomicU32>, lost: Arc<OnceLock<Instant>>, ctx: egui::Context) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
-    let device = cpal::default_host().default_input_device().ok_or("No microphone found")?;
-    let config: cpal::StreamConfig = device.default_input_config()?.into();
-    let channels = config.channels as usize;
-    let sr = config.sample_rate.0 as f32;
-    let hop = 1024; // about 47 readings a second
-    let waker = ctx.clone();
-    let (send, blocks) = std::sync::mpsc::channel::<Vec<f32>>();
-    // Not in the audio callback, which must return at once or sound is lost. Ends when the stream is dropped.
-    std::thread::spawn(move || {
-        let mut det = Detector::new(sr, lo, hi, &strings);
-        let mut steady = Steady::default();
-        let mut heard = vec![0.0f32; det.window()];
-        let mut had = false;
-        while let Ok(block) = blocks.recv() {
-            // On a busy phone, catch up by skipping readings, not sound.
-            for block in std::iter::once(block).chain(blocks.try_iter()) {
-                heard.rotate_left(hop);
-                let at = heard.len() - hop;
-                heard[at..].copy_from_slice(&block);
-            }
-            let hz = det.detect(&heard);
-            let hz = steady.push(hz, det.level(), det.plucked());
-            out.store(hz.unwrap_or(0.0).to_bits(), Relaxed);
-            if hz.is_some() || had {
-                ctx.request_repaint();
-            }
-            had = hz.is_some();
-        }
-    });
-    let on_error = move |e| {
-        eprintln!("audio error: {e}");
-        let _ = lost.set(Instant::now());
-        waker.request_repaint();
-    };
-    let mut block = Vec::with_capacity(hop);
-    let stream = device.build_input_stream(
-        &config,
-        move |data: &[f32], _: &cpal::InputCallbackInfo| {
-            for frame in data.chunks(channels) {
-                block.push(frame[0]);
-                if block.len() == hop {
-                    let _ = send.send(std::mem::replace(&mut block, Vec::with_capacity(hop)));
-                }
-            }
-        },
-        on_error,
-        None,
-    )?;
-    stream.play()?;
-    Ok(stream)
-}
-
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.listen(ctx);
         self.track(ctx);
+        self.stay_awake(ctx);
         self.show(ctx);
+        self.mic.shown.store(self.tuning_now(), Relaxed);
     }
 }
 

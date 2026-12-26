@@ -1,8 +1,10 @@
 //! What the UI needs from Android, through JNI where the NDK has no call for it.
-use crate::Platform;
-use android_activity::AndroidApp;
-use jni::objects::{JClass, JObject, JString, JValue};
-use jni::{errors::Result, JNIEnv};
+use crate::{OnFront, Platform};
+use android_activity::{AndroidApp, WindowManagerFlags};
+use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::sys::{jboolean, JNI_TRUE};
+use jni::{errors::Result, JNIEnv, NativeMethod};
+use std::sync::OnceLock;
 
 /// Runs `f` with the activity; a Java exception is cleared and becomes None.
 fn with_activity<T>(app: &AndroidApp, f: impl FnOnce(&mut JNIEnv, &JObject) -> Result<T>) -> Option<T> {
@@ -17,7 +19,8 @@ fn with_activity<T>(app: &AndroidApp, f: impl FnOnce(&mut JNIEnv, &JObject) -> R
 }
 
 pub fn platform(app: &AndroidApp) -> Platform {
-    let (mic, insets, leave, updates) = (app.clone(), app.clone(), app.clone(), app.clone());
+    let (mic, insets, leave, updates, window, life) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
+    let tuning = app.internal_data_path().map(|dir| dir.join("tuning"));
     Platform {
         font_scale: with_activity(app, font_scale).unwrap_or(1.0),
         font: std::fs::read("/system/fonts/Roboto-Regular.ttf").ok(),
@@ -37,7 +40,57 @@ pub fn platform(app: &AndroidApp) -> Platform {
             update(&updates);
             auto_update(&updates)
         }),
+        tuning: tuning.as_ref().and_then(|file| std::fs::read_to_string(file).ok()),
+        save_tuning: Box::new(move |text| {
+            if let Some(file) = &tuning {
+                let _ = std::fs::write(file, text);
+            }
+        }),
+        keep_awake: Box::new(move |on| {
+            let flag = WindowManagerFlags::KEEP_SCREEN_ON;
+            let (add, remove) = if on { (flag, WindowManagerFlags::empty()) } else { (WindowManagerFlags::empty(), flag) };
+            window.set_window_flags(add, remove);
+        }),
+        on_front: Box::new(move |call| {
+            if FRONT.set(call).is_ok() {
+                with_activity(&life, watch_life);
+            }
+        }),
     }
+}
+
+static FRONT: OnceLock<OnFront> = OnceLock::new();
+
+extern "system" fn front(_: JNIEnv, _: JClass, front: jboolean) {
+    if let Some(call) = FRONT.get() {
+        call(front == JNI_TRUE);
+    }
+}
+
+fn watch_life(env: &mut JNIEnv, activity: &JObject) -> Result<()> {
+    let class = load(env, activity, "com.koltet.mctune.Life")?;
+    env.register_native_methods(&class, &[NativeMethod { name: "front".into(), sig: "(Z)V".into(), fn_ptr: front as *mut _ }])?;
+    env.call_static_method(&class, "watch", "(Landroid/app/Activity;)V", &[JValue::Object(activity)])?;
+    Ok(())
+}
+
+/// A class from the `java` folder, which build.rs compiles.
+fn load<'a>(env: &mut JNIEnv<'a>, activity: &JObject, name: &str) -> Result<JClass<'a>> {
+    static LOADER: OnceLock<GlobalRef> = OnceLock::new();
+    if LOADER.get().is_none() {
+        let dex = env.byte_array_from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex")))?;
+        let dex = env.call_static_method("java/nio/ByteBuffer", "wrap", "([B)Ljava/nio/ByteBuffer;", &[JValue::Object(&dex)])?.l()?;
+        let parent = env.call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+        let loader = env.new_object(
+            "dalvik/system/InMemoryDexClassLoader",
+            "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
+            &[JValue::Object(&dex), JValue::Object(&parent)],
+        )?;
+        let _ = LOADER.set(env.new_global_ref(loader)?);
+    }
+    let name = env.new_string(name)?;
+    let class = env.call_method(LOADER.get().unwrap(), "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?.l()?;
+    Ok(class.into())
 }
 
 /// The file whose presence turns auto-update off. Updater.java looks for it too.
@@ -63,17 +116,7 @@ pub fn update(app: &AndroidApp) {
 
 fn install_newer(env: &mut JNIEnv, activity: &JObject) -> Result<()> {
     let activity = env.new_local_ref(activity)?; // the download may outlive the app's own reference
-    let dex = env.byte_array_from_slice(include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex")))?;
-    let dex = env.call_static_method("java/nio/ByteBuffer", "wrap", "([B)Ljava/nio/ByteBuffer;", &[JValue::Object(&dex)])?.l()?;
-    let parent = env.call_method(&activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
-    let loader = env.new_object(
-        "dalvik/system/InMemoryDexClassLoader",
-        "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
-        &[JValue::Object(&dex), JValue::Object(&parent)],
-    )?;
-    let name = env.new_string("com.koltet.mctune.Updater")?;
-    let class = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?.l()?;
-    let class = JClass::from(class);
+    let class = load(env, &activity, "com.koltet.mctune.Updater")?;
     let tag = JString::from(env.call_static_method(&class, "latest", "()Ljava/lang/String;", &[])?.l()?);
     let latest: String = env.get_string(&tag)?.into();
     if crate::newer(&latest, env!("CARGO_PKG_VERSION")) {
