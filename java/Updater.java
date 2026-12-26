@@ -10,6 +10,7 @@ import android.content.IntentFilter;
 import android.content.pm.PackageInstaller;
 import android.os.Build;
 import android.os.Bundle;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -91,7 +92,8 @@ public final class Updater extends BroadcastReceiver implements Application.Acti
     }
 
     private void commit() {
-        if (ready == null) {
+        // Auto-update may have been turned off in settings since the download began; android.rs writes this file.
+        if (ready == null || new File(activity.getFilesDir(), "no-auto-update").exists()) {
             return;
         }
         // Mutable, as the installer adds its answer to it.

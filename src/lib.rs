@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 /// What the app needs from the system it runs on.
 pub struct Platform {
-    pub dark: bool,
     pub font_scale: f32,
     pub font: Option<Vec<u8>>,
     /// Whether recording is allowed; `true` also asks the user when it isn't.
@@ -27,17 +26,21 @@ pub struct Platform {
     pub content: Box<dyn Fn() -> Option<(f32, f32)>>,
     /// Goes to the background, as Back does on the first screen.
     pub leave: Box<dyn Fn()>,
+    pub auto_update: bool,
+    /// Turns auto-update on or off, and returns which it now is.
+    pub set_auto_update: Box<dyn Fn(bool) -> bool>,
 }
 
 impl Default for Platform {
     fn default() -> Self {
         Self {
-            dark: true,
             font_scale: 1.0,
             font: None,
             mic_permission: Box::new(|_| true),
             content: Box::new(|| None),
             leave: Box::new(|| ()),
+            auto_update: true,
+            set_auto_update: Box::new(|on| on),
         }
     }
 }
@@ -68,6 +71,8 @@ fn newer(tag: &str, installed: &str) -> bool {
 struct App {
     platform: Platform,
     theme: Theme,
+    logo: egui::TextureHandle,
+    settings: bool, // on the settings screen
     picker: Option<ui::Picker>,
     inst: usize,
     tun: usize,
@@ -89,11 +94,13 @@ const IN_TUNE_CENTS: f32 = 5.0;
 
 impl App {
     fn new(ctx: &egui::Context, mut platform: Platform) -> Self {
-        let theme = Theme::new(platform.dark, platform.font_scale);
-        theme.apply(ctx, platform.dark, platform.font.take());
+        let theme = Theme::new(platform.font_scale);
+        theme.apply(ctx, platform.font.take());
         Self {
             platform,
             theme,
+            logo: ui::logo(ctx),
+            settings: false,
             picker: None,
             inst: 0,
             tun: 0,
