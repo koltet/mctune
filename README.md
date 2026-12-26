@@ -8,11 +8,11 @@ Download `mctune.apk` from the [latest release](https://github.com/koltet/mctune
 
 ## Updates
 
-McTune looks for a newer release each time it starts, downloads it and hands it to Android's installer. The first time, Android asks you to allow McTune to install apps. After that, Android 12 to 16 update without a tap once you leave the app; other versions ask you to confirm each update.
+McTune looks for a newer release each time it starts, downloads it and hands it to Android's installer. The first time, Android asks you to allow McTune to install apps. After that, Android 12 to 16 update without a tap once you leave the app; other versions ask you to confirm each update. Settings, behind the cog, shows the installed version and can turn auto-update off.
 
 ## Privacy
 
-Sound from the microphone is analysed on the phone and never stored or sent. The only network access is the update check, which asks github.com for the latest release and downloads its `mctune.apk` if it is newer. The request names the app, but not you or your phone.
+Sound from the microphone is analysed on the phone and never stored or sent. The only network access is the update check, which you can turn off in settings. It asks github.com for the latest release and downloads its `mctune.apk` if it is newer. The request names the app, but not you or your phone.
 
 ## Build
 

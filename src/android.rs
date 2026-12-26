@@ -1,6 +1,6 @@
 //! What the UI needs from Android, through JNI where the NDK has no call for it.
 use crate::Platform;
-use android_activity::{ndk::configuration::UiModeNight, AndroidApp};
+use android_activity::AndroidApp;
 use jni::objects::{JClass, JObject, JString, JValue};
 use jni::{errors::Result, JNIEnv};
 
@@ -17,9 +17,8 @@ fn with_activity<T>(app: &AndroidApp, f: impl FnOnce(&mut JNIEnv, &JObject) -> R
 }
 
 pub fn platform(app: &AndroidApp) -> Platform {
-    let (mic, insets, leave) = (app.clone(), app.clone(), app.clone());
+    let (mic, insets, leave, updates) = (app.clone(), app.clone(), app.clone(), app.clone());
     Platform {
-        dark: app.config().ui_mode_night() == UiModeNight::Yes,
         font_scale: with_activity(app, font_scale).unwrap_or(1.0),
         font: std::fs::read("/system/fonts/Roboto-Regular.ttf").ok(),
         mic_permission: Box::new(move |request| with_activity(&mic, |env, a| mic_permission(env, a, request)).unwrap_or(false)),
@@ -30,13 +29,36 @@ pub fn platform(app: &AndroidApp) -> Platform {
         leave: Box::new(move || {
             with_activity(&leave, |env, a| env.call_method(a, "moveTaskToBack", "(Z)Z", &[JValue::Bool(1)]).map(|_| ()));
         }),
+        auto_update: auto_update(app),
+        set_auto_update: Box::new(move |on| {
+            if let Some(off) = updates_off(&updates) {
+                let _ = if on { std::fs::remove_file(off) } else { std::fs::write(off, "") };
+            }
+            update(&updates);
+            auto_update(&updates)
+        }),
     }
 }
 
-/// Looks for a newer release and installs it, on a thread of its own. Any failure waits for the next launch.
+/// The file whose presence turns auto-update off. Updater.java looks for it too.
+fn updates_off(app: &AndroidApp) -> Option<std::path::PathBuf> {
+    Some(app.internal_data_path()?.join("no-auto-update"))
+}
+
+fn auto_update(app: &AndroidApp) -> bool {
+    !updates_off(app).is_some_and(|off| off.exists())
+}
+
+/// With auto-update on, looks for a newer release and installs it, on a thread of its own. Once per launch:
+/// any failure waits for the next.
 pub fn update(app: &AndroidApp) {
-    let app = app.clone();
-    std::thread::spawn(move || with_activity(&app, install_newer));
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if auto_update(app) {
+        STARTED.call_once(|| {
+            let app = app.clone();
+            std::thread::spawn(move || with_activity(&app, install_newer));
+        });
+    }
 }
 
 fn install_newer(env: &mut JNIEnv, activity: &JObject) -> Result<()> {
