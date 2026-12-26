@@ -1,0 +1,10 @@
+target/
+*.keystore
+*.jks
+
+# Unused leftovers, kept on this PC only
+/your-icon.png
+/McTune-icon.png
+/tools/icon.py
+/assets/Lovelorn-*.ttf
+/assets/OFL.txt

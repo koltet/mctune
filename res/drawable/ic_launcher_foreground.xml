@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- logo.svg; its 512-unit square is the visible 72dp of the 108dp canvas -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="768" android:viewportHeight="768">
+    <group android:translateX="145" android:translateY="126">
+        <path android:fillColor="#0A0A0A" android:pathData="M108 350C118 250 155 120 197 120C226 120 246 175 257 236C268 175 289 120 318 120C362 120 402 235 404 350H370C366 240 344 138 318 138C292 138 276 240 274 350H238C236 240 222 138 196 138C168 138 144 240 140 350ZM61.06 373.73A42 29 -22 1 1 138.94 342.27A42 29 -22 1 1 61.06 373.73ZM195.06 373.73A42 29 -22 1 1 272.94 342.27A42 29 -22 1 1 195.06 373.73ZM325.06 373.73A42 29 -22 1 1 402.94 342.27A42 29 -22 1 1 325.06 373.73Z"/>
+    </group>
+    <group android:translateX="136" android:translateY="118">
+        <path android:fillColor="#FFE600" android:pathData="M108 350C118 250 155 120 197 120C226 120 246 175 257 236C268 175 289 120 318 120C362 120 402 235 404 350H370C366 240 344 138 318 138C292 138 276 240 274 350H238C236 240 222 138 196 138C168 138 144 240 140 350ZM61.06 373.73A42 29 -22 1 1 138.94 342.27A42 29 -22 1 1 61.06 373.73ZM195.06 373.73A42 29 -22 1 1 272.94 342.27A42 29 -22 1 1 195.06 373.73ZM325.06 373.73A42 29 -22 1 1 402.94 342.27A42 29 -22 1 1 325.06 373.73Z"/>
+    </group>
+</vector>
