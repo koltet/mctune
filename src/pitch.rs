@@ -1,5 +1,11 @@
 //! YIN pitch detection with the difference function computed via FFT (O(n log n)).
+//!
+//! Several strings ringing at once have no common period for YIN to find. So each pluck is noticed by the rise
+//! of new peaks in the spectrum (as in Böck and Widmer's SuperFlux), the spectrum from just before it is
+//! subtracted, and the period of what remains, the new string, is found by autocorrelation, corrected for the
+//! window (Boersma) and taking the first of the highest peaks (McLeod and Wyvill).
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub struct Detector {
@@ -16,7 +22,21 @@ pub struct Detector {
     hann: Vec<f32>,
     level: f32,
     strings: Vec<f32>,
+    wide: Arc<dyn Fft<f32>>, // twice the window, so its autocorrelation doesn't wrap round
+    b: Vec<Complex32>,
+    long: Vec<f32>,              // Hann, over the whole window
+    long_acf: Vec<f32>,          // its autocorrelation
+    spectra: VecDeque<Vec<f32>>, // power spectra of the last readings, newest first
+    before: Vec<f32>,            // the one from just before the last pluck
+    since: usize,                // readings since that pluck
+    last: Option<f32>,
 }
+
+/// Readings a pluck takes to fill enough of the window. The spectrum from before it is a few readings older.
+const SETTLE: usize = 3;
+const HISTORY: usize = 7;
+/// Decaying strings can still beat upwards, so this much of the old power is taken off.
+const OVER: f32 = 1.5;
 
 impl Detector {
     /// Window holds at least 4 periods of `min_hz`, so low bass strings resolve cleanly, and at least
@@ -27,7 +47,18 @@ impl Detector {
         let mut planner = FftPlanner::new();
         let fft = planner.plan_fft_forward(n);
         let ifft = planner.plan_fft_inverse(n);
-        let scratch_len = fft.get_inplace_scratch_len().max(ifft.get_inplace_scratch_len());
+        let wide = planner.plan_fft_forward(2 * n);
+        let scratch_len = [&fft, &ifft, &wide].map(|f| f.get_inplace_scratch_len()).into_iter().max().unwrap();
+        let hann = |len: usize| (0..len).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / len as f32).cos()).collect::<Vec<f32>>();
+        let long = hann(n);
+        let mut b = vec![Complex32::default(); 2 * n];
+        for (b, &w) in b.iter_mut().zip(&long) {
+            b.re = w;
+        }
+        wide.process(&mut b);
+        b.iter_mut().for_each(|v| *v = v.norm_sqr().into());
+        wide.process(&mut b);
+        let long_acf = b[..n / 2].iter().map(|v| v.re / b[0].re).collect();
         Self {
             sr,
             n,
@@ -39,9 +70,17 @@ impl Detector {
             scratch: vec![Complex32::default(); scratch_len],
             d: vec![0.0; n / 2],
             cm: vec![0.0; n / 2],
-            hann: (0..n - n / 4).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * (i as f32 + 0.5) / (n - n / 4) as f32).cos()).collect(),
+            hann: hann(n - n / 4),
             level: 0.0,
             strings: strings.to_vec(),
+            wide,
+            b,
+            long,
+            long_acf,
+            spectra: VecDeque::with_capacity(HISTORY),
+            before: vec![0.0; n + 1],
+            since: usize::MAX / 2,
+            last: None,
         }
     }
 
@@ -55,15 +94,108 @@ impl Detector {
         self.level
     }
 
-    /// Fundamental in Hz, or None for silence / unpitched sound. `x.len()` must equal `window()`.
-    /// Allocation-free, so it is safe to call from the audio callback.
+    /// Whether a new pluck showed up in the last window given to `detect`.
+    pub fn plucked(&self) -> bool {
+        self.since == 0
+    }
+
+    /// Fundamental in Hz of the last string plucked, or None for silence / unpitched sound. `x.len()` must equal
+    /// `window()`, and successive windows must overlap for plucks to be noticed.
     pub fn detect(&mut self, x: &[f32]) -> Option<f32> {
-        let (n, h) = (self.n, self.n / 2);
-        assert_eq!(x.len(), n);
-        self.level = (x.iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt();
+        assert_eq!(x.len(), self.n);
+        self.level = (x.iter().map(|v| v * v).sum::<f32>() / self.n as f32).sqrt();
+        self.watch_for_pluck(x);
         if self.level < 1e-3 {
+            self.last = None;
             return None; // below about -60 dBFS RMS
         }
+        let hz = match self.added_period() {
+            Some(hz) => Some(self.settle(x, hz, true)),
+            None if self.since < SETTLE => return None, // too early to tell the new string from the old ones
+            None => self.common_pitch(x).or_else(|| self.still(x)),
+        };
+        self.last = hz;
+        hz
+    }
+
+    /// Updates the spectra, and starts afresh from the one before if many of the peaks are new.
+    fn watch_for_pluck(&mut self, x: &[f32]) {
+        let n = self.n;
+        for (b, (&x, &w)) in self.b.iter_mut().zip(x.iter().zip(&self.long)) {
+            *b = (x * w).into();
+        }
+        self.b[n..].fill(Complex32::default());
+        self.wide.process_with_scratch(&mut self.b, &mut self.scratch);
+        let mut now = if self.spectra.len() == HISTORY { self.spectra.pop_back().unwrap() } else { vec![0.0; n + 1] };
+        for (p, v) in now.iter_mut().zip(&self.b) {
+            *p = v.norm_sqr();
+        }
+        self.since += 1;
+        if let Some(old) = self.spectra.get(2) {
+            let top = (6000.0 / self.sr * n as f32) as usize; // 3 kHz
+            let floor = 1e-4 * now[4..top].iter().copied().fold(0.0, f32::max);
+            let (mut risen, mut all) = (0.0, 0.0);
+            for k in (4..top).filter(|&k| now[k] > floor && now[k] >= now[k - 1] && now[k] >= now[k + 1]) {
+                // The loudest nearby, so that vibrato doesn't count.
+                let was = old[k - 3..=k + 3].iter().copied().fold(0.0, f32::max).sqrt();
+                risen += (now[k].sqrt() - 1.2 * was).max(0.0);
+                all += now[k].sqrt();
+            }
+            if risen > 0.2 * all && self.since > 8 {
+                self.since = 0;
+                self.before.copy_from_slice(self.spectra.back().unwrap());
+            }
+        }
+        self.spectra.push_front(now);
+    }
+
+    /// Frequency, by autocorrelation, of what the last pluck added, if that is clear and still loud enough.
+    fn added_period(&mut self) -> Option<f32> {
+        let n = self.n;
+        let now = &self.spectra[0];
+        let (mut all, mut new) = (0.0, 0.0);
+        for k in 0..=n {
+            let was = self.before[k.saturating_sub(2)..=(k + 2).min(n)].iter().copied().fold(0.0, f32::max);
+            let p = (now[k] - OVER * was).max(0.0);
+            all += now[k];
+            new += p;
+            self.b[k] = p.into();
+            self.b[(2 * n - k) % (2 * n)] = p.into();
+        }
+        if new <= 0.1 * all {
+            return None;
+        }
+        self.wide.process_with_scratch(&mut self.b, &mut self.scratch);
+        for t in 1..=self.max_lag + 1 {
+            self.d[t] = self.b[t].re / self.b[0].re / self.long_acf[t];
+        }
+        let d = &self.d;
+        let peaks = || (self.min_lag..=self.max_lag).filter(|&t| d[t] > d[t - 1] && d[t] >= d[t + 1]);
+        let best = peaks().map(|t| d[t]).fold(0.0, f32::max);
+        if best < 0.7 {
+            return None;
+        }
+        let t = peaks().find(|&t| d[t] > 0.9 * best)?;
+        let (a, b, c) = (d[t - 1], d[t], d[t + 1]);
+        Some(self.sr / (t as f32 + 0.5 * (a - c) / (a - 2.0 * b + c)))
+    }
+
+    /// The last reading's note, followed by its partials alone, if they still make up much of the sound.
+    fn still(&self, x: &[f32]) -> Option<f32> {
+        let last = self.last?;
+        let partials = self.partials(x, last);
+        let real = real(&partials);
+        // A partial of amplitude 1 has a level of half the length of `hann`: a quarter from each of two stretches.
+        let amplitude = |p: &Partial| 2.0 * p.level / self.hann.len() as f32;
+        let power: f32 = partials.iter().zip(real).filter(|(_, real)| *real).map(|(p, _)| amplitude(p).powi(2) / 2.0).sum();
+        let hz = fundamental(&partials, last);
+        let enough = real.iter().filter(|&&r| r).count() >= 3 && power > 0.3 * self.level.powi(2);
+        (enough && (hz / last - 1.0).abs() < 0.01).then_some(hz)
+    }
+
+    /// Fundamental by YIN of everything that sounds.
+    fn common_pitch(&mut self, x: &[f32]) -> Option<f32> {
+        let (n, h) = (self.n, self.n / 2);
 
         // Both real signals share one complex FFT, then conj(A)*B is split out by symmetry.
         // Cross term r(t) = sum_{j<h} x[j] x[j+t]: no circular wrap since j+t < n.
@@ -125,20 +257,41 @@ impl Detector {
         let shift = if denom.abs() > f32::EPSILON { 0.5 * (s0 - s2) / denom } else { 0.0 };
         let hz = self.sr / (t as f32 + shift.clamp(-1.0, 1.0));
 
+        Some(self.settle(x, hz, false))
+    }
+
+    /// The exact pitch near `hz`. If `added`, only what the last pluck added counts.
+    fn settle(&self, x: &[f32], hz: f32, added: bool) -> f32 {
         // A loud overtone or background sound can still put that a 2nd or 3rd harmonic off. Of the pitches
         // it could be, take the lowest whose own overtones are really there.
         let range = self.sr / self.max_lag as f32..=self.sr / self.min_lag as f32;
         for ratio in [1.0 / 3.0, 0.5, 1.0, 2.0, 3.0] {
             if range.contains(&(hz * ratio)) {
-                let partials = self.partials(x, hz * ratio);
+                let mut partials = self.partials(x, hz * ratio);
+                if added {
+                    for (i, p) in partials.iter_mut().enumerate() {
+                        p.level *= self.share_added(hz * ratio * (i + 1) as f32);
+                    }
+                }
                 // Easier to believe for a pitch near one of the strings.
                 let near = self.strings.iter().any(|s| (hz * ratio / s - 1.0).abs() < 0.03);
-                if is_fundamental(&partials, if near { 0.08 } else { 0.4 }) {
-                    return Some(fundamental(&partials, hz * ratio));
+                // The autocorrelation's peak is never above the pitch, so 1 is the last one to try there.
+                if is_fundamental(&partials, if near { 0.08 } else { 0.4 }) || added && ratio == 1.0 {
+                    return fundamental(&partials, hz * ratio);
                 }
             }
         }
-        Some(hz)
+        hz
+    }
+
+    /// How much of the amplitude around `hz` came with the last pluck, from 0 to 1.
+    fn share_added(&self, hz: f32) -> f32 {
+        let k = (hz * 2.0 * self.n as f32 / self.sr).round() as usize;
+        if k < 2 || k + 2 > self.n {
+            return 1.0;
+        }
+        let sum = |spectrum: &[f32]| spectrum[k - 2..=k + 2].iter().sum::<f32>();
+        (1.0 - OVER * sum(&self.before) / sum(&self.spectra[0]).max(f32::MIN_POSITIVE)).max(0.0).sqrt()
     }
 
     /// Strength and exact frequency of the first partials of `hz`, from how far each one's phase moves
@@ -227,7 +380,7 @@ fn fundamental(partials: &[Partial; PARTIALS], fallback: f32) -> f32 {
 /// last few readings.
 ///
 /// As a string fades, hum and other strings can take over the reading. But a new note needs a new pluck, so
-/// until the sound gets louder again, the note with the most (and loudest) readings stays.
+/// until there is a pluck or the sound gets louder, the note with the most (and loudest) readings stays.
 #[derive(Default)]
 pub struct Steady {
     recent: [f32; 9],
@@ -241,9 +394,13 @@ impl Steady {
     /// Readings (about 1.5 s) without the plucked note after which any note is accepted again.
     const FORGET: usize = 70;
 
-    /// Adds a reading and its loudness, and returns the steadied pitch, or None until there is one.
-    pub fn push(&mut self, hz: Option<f32>, level: f32) -> Option<f32> {
-        if level > 1.5 * self.quietest || self.misses > Self::FORGET {
+    /// Adds a reading, its loudness and whether it is the first of a new pluck, and returns the steadied pitch,
+    /// or None until there is one.
+    pub fn push(&mut self, hz: Option<f32>, level: f32, plucked: bool) -> Option<f32> {
+        if plucked && self.misses <= 3 {
+            self.misses = 0; // keep showing the old note until the new one is clear
+        }
+        if plucked || level > 1.5 * self.quietest || self.misses > Self::FORGET {
             self.notes = Default::default();
             self.quietest = level;
         }
@@ -293,13 +450,13 @@ mod tests {
     #[test]
     fn steady_ignores_strays_and_short_gaps() {
         let mut s = Steady::default();
-        assert_eq!([110.0, 110.0].map(|hz| s.push(Some(hz), 1.0)), [None, None]);
-        assert_eq!(s.push(Some(110.0), 1.0), Some(110.0));
-        assert_eq!(s.push(Some(220.0), 1.0), Some(110.0));
-        assert_eq!(s.push(Some(110.0), 1.0), Some(110.0));
-        assert_eq!([None; 3].map(|hz| s.push(hz, 1.0)), [Some(110.0); 3]);
-        assert_eq!(s.push(None, 1.0), None); // the note has ended
-        assert_eq!(s.push(Some(146.8), 1.0), None); // and the next one starts afresh
+        assert_eq!([110.0, 110.0].map(|hz| s.push(Some(hz), 1.0, false)), [None, None]);
+        assert_eq!(s.push(Some(110.0), 1.0, false), Some(110.0));
+        assert_eq!(s.push(Some(220.0), 1.0, false), Some(110.0));
+        assert_eq!(s.push(Some(110.0), 1.0, false), Some(110.0));
+        assert_eq!([None; 3].map(|hz| s.push(hz, 1.0, false)), [Some(110.0); 3]);
+        assert_eq!(s.push(None, 1.0, false), None); // the note has ended
+        assert_eq!(s.push(Some(146.8), 1.0, false), None); // and the next one starts afresh
     }
 
     fn cents(a: f32, b: f32) -> f32 {
@@ -364,7 +521,7 @@ mod tests {
                 for start in (0..x.len() - n).step_by(1024) {
                     if let Some(got) = {
                         let hz = det.detect(&x[start..start + n]);
-                        steady.push(hz, det.level())
+                        steady.push(hz, det.level(), det.plucked())
                     } {
                         assert!(cents(got, f).abs() < 100.0, "{f} Hz read as {got}, {start} samples into pluck {pluck}");
                     }
@@ -391,10 +548,38 @@ mod tests {
     #[test]
     fn a_new_note_needs_a_new_pluck() {
         let mut s = Steady::default();
-        let mut play = |hz: f32, level: f32, times: usize| (0..times).map(|_| s.push(Some(hz), level)).last().unwrap();
+        let mut play = |hz: f32, level: f32, times: usize| (0..times).map(|_| s.push(Some(hz), level, false)).last().unwrap();
         assert_eq!(play(247.0, 0.3, 30), Some(247.0));
         assert_ne!(play(100.0, 0.05, 40), Some(100.0)); // hum, once the string has faded
         assert_eq!(play(196.0, 0.3, 5), Some(196.0));
+    }
+
+    #[test]
+    fn follows_the_string_plucked_last() {
+        // All keep ringing, some are plucked softly, and E4 is the 4th harmonic of E2 and the 3rd of A2.
+        let sr = 48000.0;
+        let strings = [82.41, 110.0, 146.83, 196.0, 246.94, 329.63];
+        let plucks = [(110.0, 1.0), (146.83, 0.4), (82.41, 1.0), (329.63, 0.7), (196.0, 0.4), (246.94, 0.6)];
+        let mut x = vec![0.0; sr as usize * 9];
+        for (i, &(f, loud)) in plucks.iter().enumerate() {
+            let at = sr as usize * 3 / 2 * i;
+            let len = x.len() - at;
+            for (v, s) in x[at..].iter_mut().zip(string(sr, f, len, &mut (i as u32 + 1))) {
+                *v += 0.3 * loud * s;
+            }
+        }
+        let mut det = Detector::new(sr, 82.41 * 0.75, 329.63 * 1.35, &strings);
+        let mut steady = Steady::default();
+        let n = det.window();
+        for start in (0..x.len() - n).step_by(1024) {
+            let hz = det.detect(&x[start..start + n]);
+            let got = steady.push(hz, det.level(), det.plucked());
+            let (i, since) = ((start + n) / (sr as usize * 3 / 2), (start + n) % (sr as usize * 3 / 2));
+            if since > sr as usize / 4 {
+                let f = plucks[i].0;
+                assert!(got.is_some_and(|got| cents(got, f).abs() < 10.0), "{f} Hz read as {got:?} {since} samples after its pluck");
+            }
+        }
     }
 
     #[test]
