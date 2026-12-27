@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "mctune"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "android-activity",
  "cpal",
