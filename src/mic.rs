@@ -1,6 +1,6 @@
 //! Listens to the microphone and works out its pitch, on a thread of its own that owns the audio stream.
 //! Opening and closing a stream can take a noticeable moment, which the UI must not wait for.
-use crate::pitch::{Detector, Steady};
+use crate::pitch::Listener;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -17,6 +17,7 @@ const REOPEN: Duration = Duration::from_millis(500);
 pub struct Target {
     pub range: (f32, f32), // Hz
     pub strings: Vec<f32>, // Hz
+    pub focus: bool, // ignore other sounds
     pub hz: Arc<AtomicU32>, // where readings go, as f32 bits; 0 = no pitch
 }
 
@@ -99,7 +100,7 @@ impl Mic {
         let mut number = 0;
         let mut reopen: Option<Instant> = None;
         let mut target: Option<Target> = None;
-        let mut ears: Option<(Detector, Steady)> = None;
+        let mut ears: Option<Listener> = None;
         let mut heard: Vec<f32> = Vec::new(); // the latest sound, at least a window of it
         let mut had = false;
         loop {
@@ -161,19 +162,15 @@ impl Mic {
                 }
             }
             let rate = stream.as_ref().unwrap().1;
-            let (detector, steady) = ears.get_or_insert_with(|| {
-                let (lo, hi) = wanted.range;
-                (Detector::new(rate, lo, hi, &wanted.strings), Steady::default())
-            });
-            let window = detector.window();
+            let ears = ears.get_or_insert_with(|| Listener::new(rate, wanted.range, &wanted.strings, wanted.focus));
+            let window = ears.window();
             if heard.len() < window {
                 heard.splice(0..0, vec![0.0; window - heard.len()]);
             }
             if !fresh {
                 continue;
             }
-            let hz = detector.detect(&heard[heard.len() - window..]);
-            let hz = steady.push(hz, detector.level(), detector.plucked());
+            let hz = ears.hear(&heard[heard.len() - window..]);
             wanted.hz.store(hz.unwrap_or(0.0).to_bits(), Relaxed);
             if (hz.is_some() || had) && self.shown.load(Relaxed) {
                 ctx.request_repaint();

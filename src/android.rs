@@ -21,6 +21,8 @@ fn with_activity<T>(app: &AndroidApp, f: impl FnOnce(&mut JNIEnv, &JObject) -> R
 pub fn platform(app: &AndroidApp) -> Platform {
     let (mic, insets, leave, updates, window, life) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
     let tuning = app.internal_data_path().map(|dir| dir.join("tuning"));
+    // Its presence turns the focus on strings off.
+    let unfocused = app.internal_data_path().map(|dir| dir.join("hear-everything"));
     Platform {
         font_scale: with_activity(app, font_scale).unwrap_or(1.0),
         font: std::fs::read("/system/fonts/Roboto-Regular.ttf").ok(),
@@ -39,6 +41,12 @@ pub fn platform(app: &AndroidApp) -> Platform {
             }
             update(&updates);
             auto_update(&updates)
+        }),
+        focus: !unfocused.as_ref().is_some_and(|file| file.exists()),
+        save_focus: Box::new(move |on| {
+            if let Some(file) = &unfocused {
+                let _ = if on { std::fs::remove_file(file) } else { std::fs::write(file, "") };
+            }
         }),
         tuning: tuning.as_ref().and_then(|file| std::fs::read_to_string(file).ok()),
         save_tuning: Box::new(move |text| {

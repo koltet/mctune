@@ -36,6 +36,8 @@ pub struct Detector {
     last: Option<f32>,
 }
 
+/// RMS level, about -60 dBFS, below which nothing counts.
+const SILENCE: f32 = 1e-3;
 /// Readings a pluck takes to fill enough of the window. The spectrum from before it is a few readings older.
 const SETTLE: usize = 3;
 const HISTORY: usize = 7;
@@ -113,9 +115,9 @@ impl Detector {
         assert_eq!(x.len(), self.n);
         self.level = (x.iter().map(|v| v * v).sum::<f32>() / self.n as f32).sqrt();
         self.watch_for_pluck(x);
-        if self.level < 1e-3 {
+        if self.level < SILENCE {
             self.last = None;
-            return None; // below about -60 dBFS RMS
+            return None;
         }
         let hz = match self.added_period() {
             Some(hz) => Some(self.settle(x, hz, true)),
@@ -191,14 +193,22 @@ impl Detector {
     /// The last reading's note, followed by its partials alone, if they still make up much of the sound.
     fn still(&self, x: &[f32]) -> Option<f32> {
         let last = self.last?;
-        let partials = self.partials(x, last);
+        let (hz, amplitude) = self.follow(x, last)?;
+        (amplitude.powi(2) / 2.0 > 0.3 * self.level.powi(2) && (hz / last - 1.0).abs() < 0.01).then_some(hz)
+    }
+
+    /// Pitch and amplitude of the string that sounds at about `hz`, by its own overtones, if there are enough of them.
+    fn follow(&self, x: &[f32], hz: f32) -> Option<(f32, f32)> {
+        let partials = self.partials(x, hz);
         let real = real(&partials);
-        // A partial of amplitude 1 has a level of half the length of `hann`: a quarter from each of two stretches.
-        let amplitude = |p: &Partial| 2.0 * p.level / self.hann.len() as f32;
-        let power: f32 = partials.iter().zip(real).filter(|(_, real)| *real).map(|(p, _)| amplitude(p).powi(2) / 2.0).sum();
-        let hz = fundamental(&partials, last);
-        let enough = real.iter().filter(|&&r| r).count() >= 3 && power > 0.3 * self.level.powi(2);
-        (enough && (hz / last - 1.0).abs() < 0.01).then_some(hz)
+        let power: f32 = partials.iter().zip(real).filter(|(_, real)| *real).map(|(p, _)| self.amplitude(p).powi(2)).sum();
+        let exact = fundamental(&partials, hz);
+        (real.iter().filter(|&&r| r).count() >= 3 && cents(exact, hz) < 20.0).then_some((exact, power.sqrt()))
+    }
+
+    /// A partial of amplitude 1 has a level of half the length of `hann`: a quarter from each of two stretches.
+    fn amplitude(&self, partial: &Partial) -> f32 {
+        2.0 * partial.level / self.hann.len() as f32
     }
 
     /// Fundamental by YIN of everything that sounds.
@@ -405,6 +415,138 @@ fn fundamental(partials: &[Partial; PARTIALS], fallback: f32) -> f32 {
     }
 }
 
+/// Hears a string through other sounds, such as talking and music.
+///
+/// A string holds its pitch, while a voice slides all the time. So a new note counts once a few successive readings
+/// agree closely. From then on its own overtones are followed, whatever else sounds, until they fade or another
+/// string is plucked.
+#[derive(Default)]
+struct Focus {
+    note: Option<Note>,
+    next: f32, // Hz of the latest reading, perhaps of a new note
+    close: usize, // successive readings that agree closely
+    loose: usize, // and those that agree roughly, as with vibrato
+    missed: bool, // whether the last reading had no part in them
+    guitar: f32, // amplitude of the loudest note lately
+    last: f32, // Hz of the latest note, perhaps gone
+}
+
+struct Note {
+    recent: [f32; 9], // Hz, latest first
+    len: usize,
+    peak: f32, // amplitude
+    misses: usize,
+}
+
+impl Focus {
+    /// Readings that must agree closely (6 cents), if near one of the strings or not.
+    const NEAR: usize = 4;
+    const FAR: usize = 12;
+    /// Readings that must agree roughly (15 cents) instead.
+    const LOOSE: usize = 12;
+
+    fn push(&mut self, raw: Option<f32>, detector: &Detector, x: &[f32]) -> Option<f32> {
+        if detector.level() < SILENCE {
+            *self = Self { guitar: self.guitar, last: self.last, ..Default::default() };
+        }
+        // Something this much weaker than the last notes is further away. Forgotten over some seconds.
+        self.guitar *= 0.9966;
+
+        match raw {
+            Some(hz) if self.loose > 0 && cents(hz, self.next) < 15.0 => {
+                self.close = if cents(hz, self.next) < 6.0 { self.close + 1 } else { 1 };
+                self.loose += 1;
+                (self.next, self.missed) = (hz, false);
+            }
+            _ if self.loose > 0 && !self.missed => self.missed = true, // one stray doesn't matter
+            Some(hz) => (self.next, self.close, self.loose, self.missed) = (hz, 1, 1, false),
+            None => (self.close, self.loose) = (0, 0),
+        }
+
+        let mut heard = self.note.as_ref().and_then(|note| {
+            let at = note.recent[0];
+            // In noise alone, its place in the spectrum would jump about.
+            let own = detector.follow(x, at).filter(|&(hz, amplitude)| amplitude > 0.05 * note.peak && cents(hz, at) < 8.0);
+            match raw.filter(|&hz| cents(hz, at) < 50.0) {
+                Some(hz) => Some((hz, own.map_or(0.0, |own| own.1))),
+                None => own,
+            }
+        });
+
+        let near = detector.strings.iter().any(|&s| cents(self.next, s) < 60.0);
+        let sure = self.close >= if near { Self::NEAR } else { Self::FAR } || self.loose >= Self::LOOSE;
+        let same = self.note.as_ref().is_some_and(|note| cents(self.next, note.recent[0]) < 80.0);
+        if sure && !self.missed && !same {
+            let amplitude = detector.follow(x, self.next).map_or(0.0, |own| own.1);
+            // A fading note may drop out and return.
+            if amplitude > 0.2 * self.guitar || cents(self.next, self.last) < 50.0 {
+                self.note = Some(Note { recent: [self.next; 9], len: 0, peak: 0.0, misses: 0 });
+                heard = Some((self.next, amplitude));
+            }
+        }
+
+        let note = self.note.as_mut()?;
+        if let Some((hz, amplitude)) = heard {
+            note.recent.rotate_right(1);
+            note.recent[0] = hz;
+            note.len = (note.len + 1).min(note.recent.len());
+            note.peak = note.peak.max(amplitude);
+            note.misses = 0;
+            self.guitar = self.guitar.max(amplitude);
+        } else {
+            note.misses += 1;
+            if note.misses > 4 {
+                self.note = None;
+                return None;
+            }
+        }
+        self.last = note.recent[0];
+        Some(median(&note.recent[..note.len]))
+    }
+}
+
+/// How far apart two frequencies are.
+fn cents(a: f32, b: f32) -> f32 {
+    1200.0 * (a / b).log2().abs()
+}
+
+/// Of at most nine values.
+fn median(values: &[f32]) -> f32 {
+    let mut sorted = [0.0; 9];
+    let sorted = &mut sorted[..values.len()];
+    sorted.copy_from_slice(values);
+    sorted.sort_unstable_by(f32::total_cmp);
+    sorted[values.len() / 2]
+}
+
+/// Finds the note being played in successive windows of sound.
+pub struct Listener {
+    detector: Detector,
+    steady: Steady,
+    focus: Option<Focus>,
+}
+
+impl Listener {
+    /// `focus` ignores sounds that aren't strings.
+    pub fn new(sr: f32, (min_hz, max_hz): (f32, f32), strings: &[f32], focus: bool) -> Self {
+        Self { detector: Detector::new(sr, min_hz, max_hz, strings), steady: Steady::default(), focus: focus.then(Focus::default) }
+    }
+
+    /// Samples `hear` expects.
+    pub fn window(&self) -> usize {
+        self.detector.window()
+    }
+
+    /// The note's steadied pitch in Hz, if there is one. Successive windows must overlap.
+    pub fn hear(&mut self, x: &[f32]) -> Option<f32> {
+        let raw = self.detector.detect(x);
+        match &mut self.focus {
+            Some(focus) => focus.push(raw, &self.detector, x),
+            None => self.steady.push(raw, self.detector.level(), self.detector.plucked()),
+        }
+    }
+}
+
 /// Turns raw readings into a steady one: decides which note was plucked, then takes the median of its
 /// last few readings.
 ///
@@ -465,10 +607,7 @@ impl Steady {
         if self.len < 3 {
             return None;
         }
-        let mut sorted = self.recent;
-        let sorted = &mut sorted[..self.len];
-        sorted.sort_unstable_by(f32::total_cmp);
-        Some(sorted[self.len / 2])
+        Some(median(&self.recent[..self.len]))
     }
 }
 
@@ -486,10 +625,6 @@ mod tests {
         assert_eq!([None; 3].map(|hz| s.push(hz, 1.0, false)), [Some(110.0); 3]);
         assert_eq!(s.push(None, 1.0, false), None); // the note has ended
         assert_eq!(s.push(Some(146.8), 1.0, false), None); // and the next one starts afresh
-    }
-
-    fn cents(a: f32, b: f32) -> f32 {
-        1200.0 * (a / b).log2()
     }
 
     /// Plucked-string-like: 8 harmonics at 1/k, exponential decay, a little noise.
@@ -516,7 +651,7 @@ mod tests {
                 let mut det = Detector::new(sr, f * 0.75, f * 1.35, &[]);
                 let x = string(sr, f, det.window(), &mut seed);
                 let got = det.detect(&x).unwrap_or_else(|| panic!("no pitch for {f} Hz @ {sr}"));
-                assert!(cents(got, f).abs() < 0.5, "{f} Hz @ {sr}: got {got} ({:+.2} cents)", cents(got, f));
+                assert!(cents(got, f) < 0.5, "{f} Hz @ {sr}: got {got} ({:.2} cents)", cents(got, f));
             }
         }
     }
@@ -528,7 +663,7 @@ mod tests {
             let mut det = Detector::new(48000.0, 25.0, 1400.0, &[]);
             let x = string(48000.0, f, det.window(), &mut seed);
             let got = det.detect(&x).unwrap();
-            assert!(cents(got, f).abs() < 1.0, "{f}: got {got}");
+            assert!(cents(got, f) < 1.0, "{f}: got {got}");
         }
     }
 
@@ -552,7 +687,7 @@ mod tests {
                         let hz = det.detect(&x[start..start + n]);
                         steady.push(hz, det.level(), det.plucked())
                     } {
-                        assert!(cents(got, f).abs() < 100.0, "{f} Hz read as {got}, {start} samples into pluck {pluck}");
+                        assert!(cents(got, f) < 100.0, "{f} Hz read as {got}, {start} samples into pluck {pluck}");
                     }
                 }
             }
@@ -570,7 +705,7 @@ mod tests {
                 .map(|i| (1..=8).map(|k| partial(k as f32)).map(|(hz, a)| a * (std::f32::consts::TAU * hz * i as f32 / sr).sin()).sum())
                 .collect();
             let got = det.detect(&x).unwrap();
-            assert!(cents(got, f).abs() < 0.5, "{f} Hz read as {got}");
+            assert!(cents(got, f) < 0.5, "{f} Hz read as {got}");
         }
     }
 
@@ -606,9 +741,62 @@ mod tests {
             let (i, since) = ((start + n) / (sr as usize * 3 / 2), (start + n) % (sr as usize * 3 / 2));
             if since > sr as usize / 4 {
                 let f = plucks[i].0;
-                assert!(got.is_some_and(|got| cents(got, f).abs() < 10.0), "{f} Hz read as {got:?} {since} samples after its pluck");
+                assert!(got.is_some_and(|got| cents(got, f) < 10.0), "{f} Hz read as {got:?} {since} samples after its pluck");
             }
         }
+    }
+
+    /// Everything `x` is heard as, with the time in seconds.
+    fn hear(x: &[f32], focus: bool) -> Vec<(f32, Option<f32>)> {
+        let mut ears = Listener::new(48000.0, (82.41 * 0.75, 329.63 * 1.35), &[82.41, 110.0, 146.83, 196.0, 246.94, 329.63], focus);
+        let n = ears.window();
+        (0..x.len() - n).step_by(1024).map(|at| ((at + n) as f32 / 48000.0, ears.hear(&x[at..at + n]))).collect()
+    }
+
+    /// Ten harmonics of a pitch that moves with time.
+    fn sliding(secs: f32, hz: impl Fn(f32) -> f32) -> Vec<f32> {
+        let mut phase = 0.0;
+        (0..(secs * 48000.0) as usize)
+            .map(|i| {
+                phase = (phase + hz(i as f32 / 48000.0) / 48000.0) % 1.0;
+                (1..=10).map(|k| (std::f32::consts::TAU * phase * k as f32).sin() / k as f32).sum::<f32>() * 0.05
+            })
+            .collect()
+    }
+
+    /// Rises and falls by a few semitones, like someone talking.
+    fn voice(secs: f32) -> Vec<f32> {
+        sliding(secs, |t| 130.0 * (0.2 * (t * 7.0).sin() + 0.1 * (t * 17.0).sin()).exp())
+    }
+
+    #[test]
+    fn focus_ignores_a_voice() {
+        let shown = |focus| hear(&voice(6.0), focus).iter().filter(|r| r.1.is_some()).count();
+        assert!(shown(false) > 20);
+        assert_eq!(shown(true), 0);
+    }
+
+    #[test]
+    fn focus_keeps_the_string_under_a_voice() {
+        let mut x = voice(3.0);
+        for (v, s) in x[24000..].iter_mut().zip(string(48000.0, 196.0, 120000, &mut 5)) {
+            *v = *v * 0.5 + s;
+        }
+        for (t, got) in hear(&x, true).into_iter().filter(|r| r.0 > 0.8 && r.0 < 2.0) {
+            assert!(got.is_some_and(|got| cents(got, 196.0) < 10.0), "read as {got:?} at {t} s");
+        }
+    }
+
+    #[test]
+    fn focus_follows_a_turning_peg_and_vibrato() {
+        // From two semitones flat to in tune within two seconds.
+        let peg = |t: f32| 110.0 * ((t - 2.5).clamp(-2.0, 0.0) / 12.0).exp2();
+        for (t, got) in hear(&sliding(3.5, peg), true).into_iter().filter(|r| r.0 > 0.7) {
+            // The window's middle is 85 ms back, and the median a few readings more.
+            assert!(got.is_some_and(|got| cents(got, peg(t - 0.17)) < 15.0), "read as {got:?} at {t} s");
+        }
+        let vibrato = hear(&sliding(3.0, |t| 196.0 * (0.012 * (t * 35.0).sin()).exp()), true);
+        assert!(vibrato.iter().filter(|r| r.0 > 0.7).all(|r| r.1.is_some_and(|got| cents(got, 196.0) < 25.0)), "{vibrato:?}");
     }
 
     #[test]

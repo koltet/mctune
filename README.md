@@ -1,6 +1,6 @@
 # McTune
 
-A small tuner for string instruments on Android, written in Rust with [egui](https://github.com/emilk/egui). Pick an instrument and a tuning, play a string, and follow the needle. Tap a string to listen for that one only. McTune remembers the last tuning, and keeps the screen on until a minute after the last note.
+A small tuner for string instruments on Android, written in Rust with [egui](https://github.com/emilk/egui). Pick an instrument and a tuning, play a string, and follow the needle. Tap a string to listen for that one only. Talking and other noise nearby are ignored, unless you turn that off in settings. McTune remembers the last tuning, and keeps the screen on until a minute after the last note.
 
 ## Install
 

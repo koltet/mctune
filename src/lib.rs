@@ -6,7 +6,6 @@ mod presets;
 mod theme;
 mod ui;
 
-pub use pitch::{Detector, Steady};
 use presets::{midi_hz, Tuning, INSTRUMENTS};
 use mic::{Mic, Target};
 use theme::Theme;
@@ -32,6 +31,9 @@ pub struct Platform {
     pub auto_update: bool,
     /// Turns auto-update on or off, and returns which it now is.
     pub set_auto_update: Box<dyn Fn(bool) -> bool>,
+    /// Whether to ignore sounds that aren't strings, and how to save that.
+    pub focus: bool,
+    pub save_focus: Box<dyn Fn(bool)>,
     /// The instrument and tuning last saved, if any, and how to save them.
     pub tuning: Option<String>,
     pub save_tuning: Box<dyn Fn(&str)>,
@@ -53,6 +55,8 @@ impl Default for Platform {
             leave: Box::new(|| ()),
             auto_update: true,
             set_auto_update: Box::new(|on| on),
+            focus: true,
+            save_focus: Box::new(|_| ()),
             tuning: None,
             save_tuning: Box::new(|_| ()),
             keep_awake: Box::new(|_| ()),
@@ -172,7 +176,7 @@ impl App {
         self.retune();
     }
 
-    /// Starts afresh after a change of tuning or lock.
+    /// Starts afresh after a change of tuning, lock or focus.
     fn retune(&mut self) {
         self.string = None;
         self.in_tune = false;
@@ -185,7 +189,7 @@ impl App {
 
     fn target(&self) -> Target {
         let strings = self.tuning().notes.iter().map(|&m| midi_hz(m as f32)).collect();
-        Target { range: self.range(), strings, hz: self.hz.clone() }
+        Target { range: self.range(), strings, focus: self.platform.focus, hz: self.hz.clone() }
     }
 
     /// Releases the mic when another window has the focus; reopens it (after permission) when back.

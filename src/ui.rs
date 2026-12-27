@@ -137,6 +137,18 @@ fn row_text(p: &Painter, t: &Theme, rect: Rect, headline: &str, supporting: &str
     }
 }
 
+/// A list row with a switch at the end; true when tapped.
+fn switch(ui: &Ui, t: &Theme, row: Rect, headline: &str, supporting: &str, on: bool) -> bool {
+    let p = ui.painter();
+    let tapped = surface(ui, row, headline, 12, CONTAINER).clicked();
+    let switch = Rect::from_center_size(pos2(row.right() - 42.0, row.center().y), vec2(52.0, 32.0));
+    row_text(p, t, row.with_max_x(switch.left()), headline, supporting, None);
+    p.rect(switch, 16, if on { ACTIVE } else { CONTAINER_HIGH }, Stroke::new(2.0f32, ACTIVE), StrokeKind::Inside);
+    let (x, radius) = if on { (switch.right() - 16.0, 12.0) } else { (switch.left() + 16.0, 8.0) };
+    p.circle_filled(pos2(x, switch.center().y), radius, WHITE);
+    tapped
+}
+
 impl App {
     pub fn show(&mut self, ctx: &egui::Context) {
         // Android's Back: close the picker or settings, else leave the app.
@@ -352,26 +364,24 @@ impl App {
         icon(p, Icon::Back, back.center(), WHITE);
         text(p, back.center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, "Settings", t.font(22.0), area.width() - 72.0);
 
-        let row = Rect::from_min_size(area.min + vec2(0.0, 68.0), vec2(area.width(), 72.0));
-        let toggle = surface(ui, row, "auto-update", 12, CONTAINER).clicked();
-        let on = self.platform.auto_update;
-        let switch = Rect::from_center_size(pos2(row.right() - 42.0, row.center().y), vec2(52.0, 32.0));
-        row_text(p, t, row.with_max_x(switch.left()), "Auto-update", "Installs new versions", None);
-        p.rect(switch, 16, if on { ACTIVE } else { CONTAINER_HIGH }, Stroke::new(2.0f32, ACTIVE), StrokeKind::Inside);
-        let (x, radius) = if on { (switch.right() - 16.0, 12.0) } else { (switch.left() + 16.0, 8.0) };
-        p.circle_filled(pos2(x, switch.center().y), radius, WHITE);
+        let row = |i: usize| Rect::from_min_size(area.min + vec2(0.0, 68.0 + 80.0 * i as f32), vec2(area.width(), 72.0));
+        let focus = switch(ui, t, row(0), "Ignore other sounds", "Filters out talking and noise", self.platform.focus);
+        let toggle = switch(ui, t, row(1), "Auto-update", "Installs new versions", self.platform.auto_update);
+        p.rect_filled(row(2), 12, CONTAINER);
+        row_text(p, t, row(2), "Version", env!("CARGO_PKG_VERSION"), None);
 
-        let row = row.translate(vec2(0.0, 80.0));
-        p.rect_filled(row, 12, CONTAINER);
-        row_text(p, t, row, "Version", env!("CARGO_PKG_VERSION"), None);
-
+        if focus {
+            self.platform.focus = !self.platform.focus;
+            (self.platform.save_focus)(self.platform.focus);
+            self.retune();
+        }
         if toggle {
-            self.platform.auto_update = (self.platform.set_auto_update)(!on);
+            self.platform.auto_update = (self.platform.set_auto_update)(!self.platform.auto_update);
         }
         if close {
             self.settings = false;
         }
-        if toggle || close {
+        if focus || toggle || close {
             ui.ctx().request_repaint();
         }
     }
