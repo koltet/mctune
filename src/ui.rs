@@ -389,9 +389,9 @@ impl App {
             tapped
         };
 
-        let bar = area.min.y + 28.0;
-        text(p, pos2(area.left() + 16.0, bar), Align2::LEFT_CENTER, "Metronome", t.font(22.0), area.width() - 72.0);
-        let close = button(pos2(area.right() - 20.0, bar), "back", Icon::Back);
+        let back = area.min + vec2(28.0, 28.0);
+        let close = button(back, "back", Icon::Back);
+        text(p, back + vec2(28.0, 0.0), Align2::LEFT_CENTER, "Metronome", t.font(22.0), area.width() - 72.0);
 
         // Tap and start along the bottom, with the length of the bar above them.
         let half = vec2((area.width() - 12.0) / 2.0, 56.0);
