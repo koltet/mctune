@@ -132,7 +132,7 @@ impl Metronome {
             drop(stream.take()); // before the queue is cleared, as it still adds to it
             self.heard.lock().unwrap().clear();
             number += 1;
-            match self.open(number) {
+            match speaker(|device, config| self.open(device, config, number)) {
                 Ok(opened) => stream = Some(opened),
                 Err(e) => {
                     let mut state = self.state();
@@ -146,19 +146,7 @@ impl Metronome {
         }
     }
 
-    fn open(&self, number: u32) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
-        let device = cpal::default_host().default_output_device().ok_or("No speaker found")?;
-        if cfg!(target_os = "android") {
-            // As for the microphone, finding cpal's default takes dozens of calls into Java.
-            let config = cpal::StreamConfig { channels: 1, sample_rate: cpal::SampleRate(48000), buffer_size: cpal::BufferSize::Default };
-            if let Ok(stream) = self.open_as(&device, &config, number) {
-                return Ok(stream);
-            }
-        }
-        self.open_as(&device, &device.default_output_config()?.into(), number)
-    }
-
-    fn open_as(&self, device: &cpal::Device, config: &cpal::StreamConfig, number: u32) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
+    fn open(&self, device: &cpal::Device, config: &cpal::StreamConfig, number: u32) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
         let rate = config.sample_rate.0 as f32;
         let channels = config.channels as usize;
         let mut clicks = Clicks::new(rate);
@@ -188,6 +176,19 @@ impl Metronome {
         stream.play()?;
         Ok(stream)
     }
+}
+
+/// Opens the speaker with `open`.
+pub fn speaker(open: impl Fn(&cpal::Device, &cpal::StreamConfig) -> Result<cpal::Stream, Box<dyn std::error::Error>>) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
+    let device = cpal::default_host().default_output_device().ok_or("No speaker found")?;
+    if cfg!(target_os = "android") {
+        // As for the microphone, finding cpal's default takes dozens of calls into Java.
+        let config = cpal::StreamConfig { channels: 1, sample_rate: cpal::SampleRate(48000), buffer_size: cpal::BufferSize::Default };
+        if let Ok(stream) = open(&device, &config) {
+            return Ok(stream);
+        }
+    }
+    open(&device, &device.default_output_config()?.into())
 }
 
 /// Makes the sound, one sample at a time.

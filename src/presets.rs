@@ -636,16 +636,75 @@ pub const INSTRUMENTS: &[Instrument] = &[
     },
 ];
 
+/// A tuning made by the user.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Custom {
+    pub name: String,
+    pub notes: Vec<u8>,
+}
+
+/// Where the user's own tunings are, as if they were an instrument after all others.
+pub const CUSTOM: usize = INSTRUMENTS.len();
+pub const CUSTOM_NAME: &str = "Custom";
+
+/// The instrument's name, the tuning's name and its notes.
+pub fn at(own: &[Custom], (i, j): (usize, usize)) -> (&str, &str, &[u8]) {
+    match INSTRUMENTS.get(i) {
+        Some(ins) => (ins.name, ins.tunings[j].name, ins.tunings[j].notes),
+        None => (CUSTOM_NAME, &own[j].name, &own[j].notes),
+    }
+}
+
+/// How many tunings instrument `i` has.
+pub fn count(own: &[Custom], i: usize) -> usize {
+    INSTRUMENTS.get(i).map_or(own.len(), |ins| ins.tunings.len())
+}
+
+/// One tuning a line: its notes, a tab and its name.
+pub fn customs_to_text(own: &[Custom]) -> String {
+    own.iter().map(|c| format!("{}\t{}\n", c.notes.iter().map(u8::to_string).collect::<Vec<_>>().join(" "), c.name)).collect()
+}
+
+pub fn customs_from_text(text: &str) -> Vec<Custom> {
+    let custom = |line: &str| {
+        let (notes, name) = line.split_once('\t')?;
+        let notes = notes.split(' ').map(|n| n.parse().ok().filter(|n| NOTES.contains(n))).collect::<Option<Vec<u8>>>()?;
+        (!name.is_empty()).then(|| Custom { name: name.into(), notes })
+    };
+    text.lines().filter_map(custom).collect()
+}
+
+/// The notes a string can have in the user's own tunings: C0 to E7.
+pub const NOTES: std::ops::RangeInclusive<u8> = 12..=100;
+
+/// `name` made fit to save: on one line, and unlike the names of the others.
+pub fn free_name(name: &str, others: &[Custom]) -> String {
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name = if name.is_empty() { "My tuning".into() } else { name };
+    let taken = |name: &str| others.iter().any(|c| c.name == name);
+    if !taken(&name) {
+        return name;
+    }
+    (2..).map(|n| format!("{name} {n}")).find(|name| !taken(name)).unwrap()
+}
+
+/// The string to tune after `note`, if there is one: from first to last, and each note once.
+pub fn after(notes: &[u8], note: u8) -> Option<u8> {
+    let i = notes.iter().position(|&n| n == note)?;
+    (i + 1..notes.len()).find(|&j| !notes[..j].contains(&notes[j])).map(|j| notes[j])
+}
+
 /// A tuning by name, as positions change from version to version.
-pub fn saved((i, j): (usize, usize)) -> String {
-    format!("{}\n{}", INSTRUMENTS[i].name, INSTRUMENTS[i].tunings[j].name)
+pub fn saved(own: &[Custom], choice: (usize, usize)) -> String {
+    let (instrument, name, _) = at(own, choice);
+    format!("{instrument}\n{name}")
 }
 
 /// The tuning `saved` gave this text for, unless it no longer exists.
-pub fn find(text: &str) -> Option<(usize, usize)> {
+pub fn find(own: &[Custom], text: &str) -> Option<(usize, usize)> {
     let (instrument, tuning) = text.split_once('\n')?;
-    let i = INSTRUMENTS.iter().position(|i| i.name == instrument)?;
-    Some((i, INSTRUMENTS[i].tunings.iter().position(|t| t.name == tuning)?))
+    let i = (0..CUSTOM).find(|&i| INSTRUMENTS[i].name == instrument).or((instrument == CUSTOM_NAME).then_some(CUSTOM))?;
+    Some((i, (0..count(own, i)).find(|&j| at(own, (i, j)).1 == tuning)?))
 }
 
 pub fn midi_hz(m: f32) -> f32 {
@@ -664,18 +723,19 @@ fn words(s: &str) -> Vec<String> {
 
 /// (instrument, tuning) indices where every query word starts a word of the instrument, the tuning's
 /// name or its notes ("dadgad", with sharps or flats). Best matches on the tuning's name come first.
-pub fn search(query: &str) -> Vec<(usize, usize)> {
+pub fn search(own: &[Custom], query: &str) -> Vec<(usize, usize)> {
     const FLATS: [&str; 12] = ["c", "db", "d", "eb", "e", "f", "gb", "g", "ab", "a", "bb", "b"];
     let q = words(query);
     let phrase = q.join(" ");
     let mut found = Vec::new();
-    for (i, ins) in INSTRUMENTS.iter().enumerate() {
-        for (j, t) in ins.tunings.iter().enumerate() {
-            let sharps: String = t.notes.iter().map(|&m| note_name(m).replace(|c: char| c.is_ascii_digit(), "")).collect();
-            let flats: String = t.notes.iter().map(|&m| FLATS[m as usize % 12]).collect();
-            let hay = words(&format!("{} {} {sharps} {flats}", ins.name, t.name));
+    for i in 0..=CUSTOM {
+        for j in 0..count(own, i) {
+            let (instrument, name, notes) = at(own, (i, j));
+            let sharps: String = notes.iter().map(|&m| note_name(m).replace(|c: char| c.is_ascii_digit(), "")).collect();
+            let flats: String = notes.iter().map(|&m| FLATS[m as usize % 12]).collect();
+            let hay = words(&format!("{} {} {sharps} {flats}", instrument, name));
             if q.iter().all(|w| hay.iter().any(|h| h.starts_with(w.as_str()))) {
-                let name = words(t.name).join(" ");
+                let name = words(name).join(" ");
                 let rank = if name == phrase { 0 } else if name.starts_with(&phrase) { 1 } else if name.contains(&phrase) { 2 } else { 3 };
                 let partial = q.iter().filter(|w| !hay.contains(w)).count(); // "drop c" is not quite "Drop C#"
                 found.push((rank, partial, i, j));
@@ -688,7 +748,7 @@ pub fn search(query: &str) -> Vec<(usize, usize)> {
 
 #[test]
 fn searching() {
-    let top = |q: &str| search(q).first().map(|&(i, j)| (INSTRUMENTS[i].name, INSTRUMENTS[i].tunings[j].name));
+    let top = |q: &str| search(&[], q).first().map(|&(i, j)| (INSTRUMENTS[i].name, INSTRUMENTS[i].tunings[j].name));
     assert_eq!(top("drop d"), Some(("Guitar", "Drop D")));
     assert_eq!(top(" DADGAD "), Some(("Guitar", "DADGAD")));
     assert_eq!(top("bass drop c"), Some(("Bass", "Drop C")));
@@ -708,10 +768,31 @@ fn names() {
 fn every_tuning_is_found_again() {
     for (i, ins) in INSTRUMENTS.iter().enumerate() {
         for j in 0..ins.tunings.len() {
-            assert_eq!(find(&saved((i, j))), Some((i, j)));
+            assert_eq!(find(&[], &saved(&[], (i, j))), Some((i, j)));
         }
     }
     for text in ["", "Guitar", "Guitar\nNo such tuning", "No such instrument\nStandard"] {
-        assert_eq!(find(text), None);
+        assert_eq!(find(&[], text), None);
     }
+}
+
+#[test]
+fn own_tunings() {
+    let own = vec![Custom { name: "Joe's: low".into(), notes: vec![33, 40, 45] }, Custom { name: "Two".into(), notes: vec![69, 69] }];
+    assert_eq!(customs_from_text(&customs_to_text(&own)), own);
+    assert_eq!(customs_from_text("\n40 x\tBad\n200\tHigh\n40\t\nno tab"), []);
+    assert_eq!(find(&own, &saved(&own, (CUSTOM, 1))), Some((CUSTOM, 1)));
+    assert_eq!(find(&[], &saved(&own, (CUSTOM, 1))), None);
+    assert_eq!(search(&own, "joe"), [(CUSTOM, 0)]);
+    assert!(INSTRUMENTS.iter().all(|i| i.name != CUSTOM_NAME));
+    assert_eq!(free_name(" Two\n", &own), "Two 2");
+    assert_eq!(free_name("\t", &own), "My tuning");
+}
+
+#[test]
+fn strings_in_turn() {
+    assert_eq!(after(&[40, 45, 50], 40), Some(45));
+    assert_eq!(after(&[40, 45, 50], 50), None);
+    assert_eq!(after(&[40, 40, 45, 40, 50], 40), Some(45));
+    assert_eq!(after(&[40, 40, 45, 40, 50], 45), Some(50));
 }

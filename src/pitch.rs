@@ -473,7 +473,7 @@ impl Focus {
             }
         });
 
-        let near = detector.strings.iter().any(|&s| cents(self.next, s) < 60.0);
+        let near = detector.strings.is_empty() || detector.strings.iter().any(|&s| cents(self.next, s) < 60.0);
         let sure = self.close >= if near { Self::NEAR } else { Self::FAR } || self.loose >= Self::LOOSE;
         let same = self.note.as_ref().is_some_and(|note| cents(self.next, note.recent[0]) < 80.0);
         if sure && !self.missed && !same {
@@ -527,7 +527,7 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// `focus` ignores sounds that aren't strings.
+    /// `strings` are the notes to expect, or none if it could be any. `focus` ignores sounds that aren't strings.
     pub fn new(sr: f32, (min_hz, max_hz): (f32, f32), strings: &[f32], focus: bool) -> Self {
         Self { detector: Detector::new(sr, min_hz, max_hz, strings), steady: Steady::default(), focus: focus.then(Focus::default) }
     }
