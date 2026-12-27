@@ -1,6 +1,10 @@
 # McTune
 
-A small tuner for string instruments on Android, written in Rust with [egui](https://github.com/emilk/egui). Pick an instrument and a tuning, play a string, and follow the needle. Tap a string to listen for that one only. McTune remembers the last tuning, and keeps the screen on until a minute after the last note.
+A small tuner for string instruments on Android, written in Rust with [egui](https://github.com/emilk/egui). Pick an instrument and a tuning, play a string, and follow the needle. Tap a string to hear its note, or hold it to listen for that one only. Talking and other noise nearby are ignored, unless you turn that off in settings. McTune remembers the last tuning, and keeps the screen on until a minute after the last note.
+
+The metronome icon opens a metronome from 30 to 250 beats per minute, with 1 to 12 beats per bar and tap tempo. The microphone is off while it is open.
+
+Settings also has a chromatic mode, which shows any note, auto-advance, which locks the next string once one is in tune, and the concert pitch (A4, 400 to 480 Hz). Make your own tunings under Custom in the list of tunings.
 
 ## Install
 
