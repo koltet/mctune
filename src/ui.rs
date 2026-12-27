@@ -1,5 +1,6 @@
-//! The three screens, laid out to Material 3: the tuner, the tuning picker with search, and settings.
+//! The four screens, laid out to Material 3: the tuner, the tuning picker with search, the metronome, and settings.
 //! Sizes are in dp.
+use crate::metronome::BPM;
 use crate::presets::{midi_hz, note_name, search, INSTRUMENTS};
 use crate::theme::{Theme, ACTIVE, CONTAINER, CONTAINER_HIGH, GOOD, GOOD_ZONE, OUTLINE, SELECTED, SURFACE, WHITE};
 use crate::{App, IN_TUNE_CENTS};
@@ -30,6 +31,11 @@ enum Icon {
     Mic,
     Lock,
     Cog,
+    Metronome,
+    Minus,
+    Plus,
+    Play,
+    Stop,
 }
 
 /// A 24dp icon.
@@ -71,6 +77,23 @@ fn icon(p: &Painter, icon: Icon, c: Pos2, col: Color32) {
                 c + egui::Vec2::angled((i as f32 - 0.5) / 32.0 * std::f32::consts::TAU) * r
             });
             p.add(Shape::closed_line(teeth.collect(), s));
+        }
+        Icon::Metronome => {
+            let case = [(-3.0, -9.0), (3.0, -9.0), (7.5, 9.0), (-7.5, 9.0)];
+            p.add(Shape::closed_line(case.map(|(x, y)| c + vec2(x, y)).to_vec(), s));
+            line(&[(-6.0, 4.0), (6.0, 4.0)]);
+            line(&[(0.0, 4.0), (7.5, -7.0)]);
+        }
+        Icon::Minus => line(&[(-7.0, 0.0), (7.0, 0.0)]),
+        Icon::Plus => {
+            line(&[(-7.0, 0.0), (7.0, 0.0)]);
+            line(&[(0.0, -7.0), (0.0, 7.0)]);
+        }
+        Icon::Play => {
+            p.add(Shape::convex_polygon(vec![c + vec2(-4.5, -7.0), c + vec2(6.5, 0.0), c + vec2(-4.5, 7.0)], col, Stroke::NONE));
+        }
+        Icon::Stop => {
+            p.rect_filled(Rect::from_center_size(c, vec2(12.0, 12.0)), 1, col);
         }
         // Smaller than the rest: it sits on a badge.
         Icon::Lock => {
@@ -139,9 +162,14 @@ fn row_text(p: &Painter, t: &Theme, rect: Rect, headline: &str, supporting: &str
 
 impl App {
     pub fn show(&mut self, ctx: &egui::Context) {
-        // Android's Back: close the picker or settings, else leave the app.
+        // Android's Back: close the picker, settings or metronome, else leave the app.
         if ctx.input(|i| i.key_pressed(Key::Escape)) && self.picker.take().is_none() && !std::mem::take(&mut self.settings) {
-            (self.platform.leave)();
+            if self.clicking {
+                self.show_metronome(false);
+                ctx.request_repaint(); // to listen again
+            } else {
+                (self.platform.leave)();
+            }
         }
         let screen = ctx.screen_rect();
         let ppp = ctx.pixels_per_point();
@@ -159,6 +187,8 @@ impl App {
                 self.pick(ui, area, picker);
             } else if self.settings {
                 self.settings(ui, area);
+            } else if self.clicking {
+                self.clicks(ui, area);
             } else {
                 self.tuner(ui, area);
             }
@@ -169,10 +199,11 @@ impl App {
         let t = &self.theme;
         let p = ui.painter().clone();
 
-        // The logo and the cog either side of the search bar.
+        // The metronome and the cog either side of the search bar.
         let bar = Rect::from_min_max(area.min + vec2(52.0, 0.0), pos2(area.right() - 52.0, area.top() + 56.0));
-        let logo = Rect::from_center_size(pos2(area.left() + 20.0, bar.center().y), vec2(40.0, 40.0));
-        egui::Image::new((self.logo.id(), logo.size())).corner_radius(20).paint_at(ui, logo);
+        let metronome = Rect::from_center_size(pos2(area.left() + 20.0, bar.center().y), vec2(48.0, 48.0));
+        let clicks = surface(ui, metronome, "metronome", 24, Color32::TRANSPARENT).clicked();
+        icon(&p, Icon::Metronome, metronome.center(), WHITE);
         let cog = Rect::from_center_size(pos2(area.right() - 20.0, bar.center().y), vec2(48.0, 48.0));
         self.settings = surface(ui, cog, "settings", 24, Color32::TRANSPARENT).clicked();
         icon(&p, Icon::Cog, cog.center(), WHITE);
@@ -213,7 +244,10 @@ impl App {
             self.lock = tapped.filter(|_| tapped != self.lock);
             self.retune();
         }
-        if ask || tapped.is_some() || self.picker.is_some() || self.settings {
+        if clicks {
+            self.show_metronome(true);
+        }
+        if ask || tapped.is_some() || !self.tuning_now() {
             ui.ctx().request_repaint();
         }
     }
@@ -343,6 +377,116 @@ impl App {
         tapped
     }
 
+    /// The metronome: the beats of the bar, the tempo, and start and stop.
+    fn clicks(&mut self, ui: &Ui, area: Rect) {
+        let t = &self.theme;
+        let p = ui.painter();
+        let m = &self.metronome;
+        let (bpm, beats, playing) = (m.bpm(), m.beats(), m.playing());
+        let button = |at: Pos2, id: &str, sign: Icon| {
+            let tapped = surface(ui, Rect::from_center_size(at, vec2(48.0, 48.0)), id, 24, Color32::TRANSPARENT).clicked();
+            icon(p, sign, at, WHITE);
+            tapped
+        };
+
+        let bar = area.min.y + 28.0;
+        text(p, pos2(area.left() + 16.0, bar), Align2::LEFT_CENTER, "Metronome", t.font(22.0), area.width() - 72.0);
+        let close = button(pos2(area.right() - 20.0, bar), "back", Icon::Back);
+
+        // Tap and start along the bottom, with the length of the bar above them.
+        let half = vec2((area.width() - 12.0) / 2.0, 56.0);
+        let wide = |left: f32, id: &str, sign: Option<Icon>, name: &str, fill: Color32| {
+            let rect = Rect::from_min_size(pos2(left, area.bottom() - half.y), half);
+            let tap = surface(ui, rect, id, 28, fill);
+            let label = p.layout_no_wrap(name.into(), t.font(16.0), WHITE);
+            let lead = if sign.is_some() { 32.0 } else { 0.0 };
+            let left = rect.center().x - (label.size().x + lead) / 2.0;
+            if let Some(sign) = sign {
+                icon(p, sign, pos2(left + 12.0, rect.center().y), WHITE);
+            }
+            words(p, pos2(left + lead, rect.center().y), label, t.font(16.0));
+            tap
+        };
+        let tap = wide(area.left(), "tap", None, "Tap tempo", CONTAINER_HIGH);
+        let (sign, name) = if playing { (Icon::Stop, "Stop") } else { (Icon::Play, "Start") };
+        let toggle = wide(area.right() - half.x, "start", Some(sign), name, ACTIVE).clicked();
+
+        let card = Rect::from_min_size(pos2(area.left(), area.bottom() - half.y - 84.0), vec2(area.width(), 72.0));
+        p.rect_filled(card, 12, CONTAINER);
+        let y = card.center().y;
+        text(p, pos2(card.left() + 16.0, y), Align2::LEFT_CENTER, "Beats per bar", t.font(16.0), card.width() - 160.0);
+        if button(pos2(card.right() - 116.0, y), "fewer", Icon::Minus) {
+            m.set_beats(beats - 1);
+        }
+        text(p, pos2(card.right() - 72.0, y), Align2::CENTER_CENTER, &beats.to_string(), t.font(16.0), 40.0);
+        if button(pos2(card.right() - 28.0, y), "more", Icon::Plus) {
+            m.set_beats(beats + 1);
+        }
+
+        // The rest, centred in what is left: beats, tempo and slider.
+        let mid = Rect::from_min_max(pos2(area.left(), area.top() + 68.0), pos2(area.right(), card.top() - 16.0));
+        let big = (mid.height() * 0.3).clamp(48.0, 112.0);
+        let number = p.layout_no_wrap(bpm.to_string(), FontId::proportional(big), WHITE);
+        let height = 24.0 + 16.0 + number.size().y + 24.0 + 24.0 + 48.0;
+        let x = mid.center().x;
+        let mut y = mid.top() + ((mid.height() - height) / 2.0).max(0.0);
+
+        // The first beat is larger, as it sounds different.
+        let lit = m.lit();
+        let pitch = (mid.width() / beats as f32).min(32.0);
+        for i in 0..beats {
+            let at = pos2(x + (i as f32 - (beats - 1) as f32 / 2.0) * pitch, y + 12.0);
+            let radius = if i == 0 && beats > 1 { 10.0 } else { 7.0 };
+            p.circle_filled(at, radius, if lit == Some(i) { WHITE } else { SELECTED });
+        }
+        y += 24.0 + 16.0;
+        let size = number.size();
+        p.galley(pos2(x - size.x / 2.0, y), number, WHITE);
+        y += size.y;
+        let error = m.error().map(|e| format!("Can't play sound: {e}"));
+        text(p, pos2(x, y), Align2::CENTER_TOP, error.as_deref().unwrap_or("beats per minute"), t.font(14.0), mid.width());
+        y += 24.0 + 24.0 + 24.0;
+
+        // Built like the tuner's meter, between a step down and a step up.
+        if button(pos2(mid.left() + 20.0, y), "slower", Icon::Minus) {
+            m.set_bpm(bpm - 1);
+        }
+        if button(pos2(mid.right() - 20.0, y), "faster", Icon::Plus) {
+            m.set_bpm(bpm + 1);
+        }
+        let slider = Rect::from_x_y_ranges(mid.left() + 56.0..=mid.right() - 56.0, y - 24.0..=y + 24.0);
+        let (lo, hi) = (*BPM.start() as f32, *BPM.end() as f32);
+        let drag = ui.interact(slider, ui.id().with("tempo"), Sense::click_and_drag());
+        if let Some(at) = drag.interact_pointer_pos() {
+            m.set_bpm(egui::remap_clamp(at.x, slider.x_range(), lo..=hi).round() as u32);
+        }
+        let handle = egui::remap_clamp(m.bpm() as f32, lo..=hi, slider.x_range());
+        for (a, b, col) in [(slider.left(), handle - 8.0, ACTIVE), (handle + 8.0, slider.right(), CONTAINER_HIGH)] {
+            if b > a {
+                p.rect_filled(Rect::from_x_y_ranges(a..=b, y - 8.0..=y + 8.0), 4, col);
+            }
+        }
+        p.rect_filled(Rect::from_center_size(pos2(handle, y), vec2(4.0, 44.0)), 2, WHITE);
+
+        // On the press, not the release: that is where the beat is.
+        if tap.is_pointer_button_down_on() && ui.input(|i| i.pointer.any_pressed()) {
+            if let Some(bpm) = self.taps.tap(ui.input(|i| i.time)) {
+                m.set_bpm(bpm);
+            }
+        }
+        if toggle && playing {
+            m.stop();
+        } else if toggle {
+            m.start();
+        }
+        if (m.bpm(), m.beats(), m.playing()) != (bpm, beats, playing) || close {
+            ui.ctx().request_repaint();
+        }
+        if close {
+            self.show_metronome(false);
+        }
+    }
+
     fn settings(&mut self, ui: &Ui, area: Rect) {
         let t = &self.theme;
         let p = ui.painter();
@@ -350,7 +494,9 @@ impl App {
         let back = Rect::from_center_size(area.min + vec2(28.0, 28.0), vec2(48.0, 48.0));
         let close = surface(ui, back, "back", 24, Color32::TRANSPARENT).clicked();
         icon(p, Icon::Back, back.center(), WHITE);
-        text(p, back.center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, "Settings", t.font(22.0), area.width() - 72.0);
+        text(p, back.center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, "Settings", t.font(22.0), area.width() - 104.0);
+        let logo = Rect::from_center_size(pos2(area.right() - 20.0, back.center().y), vec2(40.0, 40.0));
+        egui::Image::new((self.logo.id(), logo.size())).corner_radius(20).paint_at(ui, logo);
 
         let row = Rect::from_min_size(area.min + vec2(0.0, 68.0), vec2(area.width(), 72.0));
         let toggle = surface(ui, row, "auto-update", 12, CONTAINER).clicked();

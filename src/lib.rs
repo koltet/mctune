@@ -1,5 +1,6 @@
 #[cfg(target_os = "android")]
 mod android;
+mod metronome;
 mod mic;
 mod pitch;
 mod presets;
@@ -8,6 +9,7 @@ mod ui;
 
 pub use pitch::{Detector, Steady};
 use presets::{midi_hz, Tuning, INSTRUMENTS};
+use metronome::{Metronome, Taps};
 use mic::{Mic, Target};
 use theme::Theme;
 
@@ -95,6 +97,9 @@ struct App {
     theme: Theme,
     logo: egui::TextureHandle,
     settings: bool, // on the settings screen
+    clicking: bool, // on the metronome screen
+    metronome: Metronome,
+    taps: Taps,
     picker: Option<ui::Picker>,
     inst: usize,
     tun: usize,
@@ -113,7 +118,7 @@ struct App {
 
 /// How far off still counts as in tune, once there.
 const IN_TUNE_CENTS: f32 = 5.0;
-/// How long the screen stays on after the last note: both hands are on the instrument, not the phone.
+/// How long the screen stays on after the last note or click: both hands are on the instrument, not the phone.
 const AWAKE: Duration = Duration::from_secs(60);
 
 impl App {
@@ -122,9 +127,13 @@ impl App {
         theme.apply(ctx, platform.font.take());
         let (inst, tun) = platform.tuning.take().and_then(|saved| presets::find(&saved)).unwrap_or((0, 0));
         let mic = Mic::new(ctx.clone());
-        let (left, waker) = (mic.clone(), ctx.clone());
+        let metronome = Metronome::new(ctx.clone());
+        let (left, clicks, waker) = (mic.clone(), metronome.clone(), ctx.clone());
         (platform.on_front)(Box::new(move |front| {
             left.set_front(front);
+            if !front {
+                clicks.stop();
+            }
             waker.request_repaint();
         }));
         Self {
@@ -132,6 +141,9 @@ impl App {
             theme,
             logo: ui::logo(ctx),
             settings: false,
+            clicking: false,
+            metronome,
+            taps: Taps::default(),
             picker: None,
             inst,
             tun,
@@ -188,9 +200,22 @@ impl App {
         Target { range: self.range(), strings, hz: self.hz.clone() }
     }
 
+    /// Opens the metronome or goes back to the tuner, which would hear the clicks. So only one of them runs.
+    fn show_metronome(&mut self, show: bool) {
+        self.clicking = show;
+        if show {
+            self.mic.stop();
+            self.retune();
+        } else {
+            self.metronome.stop();
+        }
+    }
+
     /// Releases the mic when another window has the focus; reopens it (after permission) when back.
     fn listen(&mut self, ctx: &egui::Context) {
-        if !ctx.input(|i| i.focused) {
+        if self.clicking {
+            // show_metronome released it.
+        } else if !ctx.input(|i| i.focused) {
             self.mic.stop();
             self.hz = Default::default();
         } else if !self.mic.listening() && self.mic.error().is_none() {
@@ -207,11 +232,14 @@ impl App {
 
     /// Whether the tuner itself is on screen.
     fn tuning_now(&self) -> bool {
-        self.picker.is_none() && !self.settings
+        self.picker.is_none() && !self.settings && !self.clicking
     }
 
-    /// Keeps the screen on while there are notes, and for a while after.
+    /// Keeps the screen on while there are notes or clicks, and for a while after.
     fn stay_awake(&mut self, ctx: &egui::Context) {
+        if self.metronome.playing() {
+            self.last = Instant::now();
+        }
         let left = AWAKE.saturating_sub(self.last.elapsed());
         if self.awake == left.is_zero() {
             self.awake = !self.awake;
